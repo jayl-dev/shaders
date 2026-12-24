@@ -32,36 +32,36 @@ And its version of the game: **[play it here](https://jayl-dev.github.io/shaders
 
 ## Try it yourself
 
-To test the AI models you're interested in, try these prompts. They're abstract on purpose: the model has to work out what's needed, so it takes a very capable one to do them well.
+To test the AI models you're interested in, try these prompts. They're abstract on purpose: they name the techniques but not how to use them, so it takes a very capable model to do them well.
 
 **River**
 
 ```text
-Create an HTML demo where I can draw a river and watch it come alive. Use shaders, and make the water look and move like it belongs in a AAA game.
+Create an HTML demo where I can draw a river and watch it come alive. Use WebGL shaders with a height map, normal map, flow map and depth-based color, plus refraction, reflections, caustics and foam. Make the water look and move like it belongs in a AAA game.
 ```
 
 **Grass**
 
 ```text
-Create a top-down HTML demo where I can paint a meadow. Use shaders, and make every blade feel alive in the wind and react to my touch.
+Create a top-down HTML demo where I can paint a meadow. Use WebGL shaders with GPU instancing, a noise-driven wind map, shadow mapping, ambient occlusion and subsurface scattering. Make every blade feel alive in the wind and react to my touch.
 ```
 
 **Snow**
 
 ```text
-Create a top-down HTML demo of deep snow. Use shaders, and make it remember everywhere I walk, the way the best open-world games do.
+Create a top-down HTML demo of deep snow. Use WebGL shaders with a dynamic height map, displacement, normals rebuilt in real time, soft shadows, subsurface scattering and sparkle. Make it remember everywhere I walk, the way the best open-world games do.
 ```
 
 **Trees**
 
 ```text
-Create a top-down HTML demo where I can grow a forest. Use shaders, and make it feel like a real place, with its own light, wind and seasons.
+Create a top-down HTML demo where I can grow a forest. Use WebGL shaders with instanced foliage, layered wind animation, a shadow map, a depth buffer, ambient occlusion and light through the leaves. Make it feel like a real place, with its own weather and seasons.
 ```
 
 **The game**
 
 ```text
-Now bring all of these together into a small 2.5D game set in a Christmas town. Make it beautiful, original and worth exploring. Surprise me.
+Now bring all of these together into a small 2.5D game set in a Christmas town. Add dynamic lights, planar reflections, volumetric fog, particles, bloom, depth of field and HDR tone mapping. Make it beautiful, original and worth exploring. Surprise me.
 ```
 
 Give each model the same prompts, in the same order and in one chat, so the game can build on the demos.
