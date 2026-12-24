@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bloom and Color Grading: Gray Box</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0d0e11; font: 13px/1.4 system-ui, sans-serif; color: #f2f2f2; }
+  #c { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: crosshair; }
+  #panel { position: fixed; top: 12px; right: 12px; width: 250px; max-height: calc(100% - 24px); overflow: auto; background: rgba(28,28,30,.9); border-radius: 8px; padding: 12px; }
+  summary { cursor: pointer; font-weight: 600; }
+  p { margin: 8px 0; color: #bbb; }
+  .views { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; margin: 10px 0; }
+  button { font: inherit; color: inherit; background: #3a3a3e; border: 0; border-radius: 5px; padding: 6px 4px; cursor: pointer; }
+  button[aria-pressed=true] { background: #ffd166; color: #20180a; }
+  .row { display: grid; grid-template-columns: 82px 1fr 44px; align-items: center; gap: 8px; margin: 6px 0; }
+  .row input { width: 100%; min-width: 0; accent-color: #ffd166; }
+  output { text-align: right; color: #bbb; font-variant-numeric: tabular-nums; }
+  .check { display: flex; gap: 6px; align-items: center; margin: 7px 0; cursor: pointer; }
+  .check input { accent-color: #ffd166; }
+  :focus-visible { outline: 2px solid #ffd166; outline-offset: 1px; }
+  .head { font-weight: 600; margin: 12px 0 2px; border-top: 1px solid #444; padding-top: 10px; }
+  #curve { width: 100%; height: 84px; display: block; background: #161618; border-radius: 5px; margin: 8px 0 2px; }
+  #looks { grid-template-columns: 1fr 1fr 1fr; margin: 6px 0; }
+  pre { margin: 8px 0 0; font: 11px/1.5 ui-monospace, Menlo, monospace; white-space: pre-wrap; color: #ccc; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<details id="panel" open>
+  <summary>Bloom and color grading</summary>
+  <p>Click a box to make it glow. Drag to turn the view.</p>
+  <div class="views" id="views"><button>Result</button><button>Half and half</button><button>Bright parts</button><button>Glow only</button></div>
+  <label class="check head"><input type="checkbox" id="bloomOn" checked> Bloom</label>
+  <div id="bloom"></div>
+  <label class="check head"><input type="checkbox" id="gradeOn" checked> Color grading</label>
+  <div class="views" id="looks"></div>
+  <div id="grade"></div>
+  <canvas id="curve" aria-label="How dark to bright tones are changed"></canvas>
+  <p style="margin-top:2px">Left to right: dark to bright. Dashed: no change.</p>
+  <div class="head">Scene</div><div id="world"></div>
+  <label class="check"><input type="checkbox" id="move" checked> Move a light by itself</label>
+  <details style="margin-top:10px"><summary>Shader code</summary><pre id="src"></pre></details>
+</details>
+<script>
+'use strict';
+const HEAD = '#version 300 es\nprecision highp float;\n';
+/* The scene: gray boxes, some of them glowing. Colours can go far above 1, which is what bloom needs. */
+const SCENE = HEAD + `
+const int N = 14, L = 5; uniform vec3 mid[N], half_[N], glow[N], lampAt[L], lampColor[L]; uniform int lampBox[L];
+uniform vec3 eye, right, up, ahead; uniform vec2 size; uniform float zoom, shift; out vec4 result;
+float hit(vec3 o, vec3 d, int i, out vec3 n) {
+  vec3 k = 1. / d, a = (mid[i] - o) * k, r = abs(k) * half_[i], lo = a - r, hi = a + r; float t = max(lo.x, max(lo.y, lo.z)); n = -sign(d) * step(vec3(t), lo);
+  return t > 0. && t < min(hi.x, min(hi.y, hi.z)) ? t : 1e5;
+}
+vec3 trace(vec2 p) {
+  vec2 q = (p * 2. - size) / size.y; vec3 d = ahead + (right * (q.x + shift) + up * q.y) * zoom + 1e-6, n = vec3(0, 1, 0), m;
+  float t = d.y < 0. ? -eye.y / d.y : 1e4; int id = -1; for (int i = 0; i < N; i++) { float s = hit(eye, d, i, m); if (s < t) { t = s; n = m; id = i; } }
+  vec3 dark = vec3(.010, .012, .016); if (t > 70.) return dark; vec3 at = eye + d * t;
+  if (id >= 0 && glow[id].r + glow[id].g + glow[id].b > 0.) return glow[id] * (.75 + .25 * max(-dot(normalize(d), n), 0.));
+  float base = .55; if (id < 0) { vec2 g = abs(fract(at.xz) - .5); base = mix(.34, .24, step(.48, max(g.x, g.y)) * exp(-t * .03)); }
+  vec3 c = vec3(.050, .054, .064) * (.7 + .3 * n.y + .12 * n.x);
+  for (int j = 0; j < L; j++) { if (lampBox[j] < 0) continue; vec3 v = lampAt[j] - at; float r2 = dot(v, v), f = max(dot(n, v) / sqrt(r2) + .08, 0.); if (f <= 0. || r2 > 90.) continue; bool blocked = false;
+    for (int i = 0; i < N; i++) if (i != lampBox[j] && i != id && hit(at + n * .004, v, i, m) < 1.) { blocked = true; break; } if (!blocked) c += lampColor[j] * f / (r2 + .6); }
+  return mix(c * base, dark, 1. - exp(-t * .012));
+}
+void main() { vec3 c = vec3(0); for (int i = 0; i < 4; i++) c += min(trace(gl_FragCoord.xy + vec2(i & 1, i >> 1) * .5 - .25), 20.); result = vec4(c / 4., 1); }`;
+/* The two effects themselves. */
+const BRIGHT = `// BLOOM, STEP 1. Keep only the parts brighter than the cutoff.
+vec3 brightPart(vec3 colour) {
+  float brightness = max(colour.r, max(colour.g, colour.b));
+  float keep = max(brightness - cutoff, 0.0) / max(brightness, 0.0001);
+  return colour * keep;
+}
+`, SHRINK = `
+// BLOOM, STEP 2. Shrink it again and again: 1/2, 1/4, 1/8 ...
+// Each smaller copy is a wider blur, almost for free.
+vec3 shrink(sampler2D big, vec2 uv, vec2 pixel) {
+  vec3 sum = vec3(0);
+  for (int y = -1; y <= 2; y++)
+    for (int x = -1; x <= 2; x++)
+      sum += texture(big, uv + (vec2(x, y) - 0.5) * pixel).rgb;
+  return sum / 16.0;
+}
+`, GROW = `
+// BLOOM, STEP 3. Grow back up, mixing the wide blur into the sharper copy.
+vec3 grow(sampler2D sharper, sampler2D wider, vec2 uv, vec2 pixel) {
+  vec3 blur = vec3(0);
+  for (int y = -1; y <= 1; y++)
+    for (int x = -1; x <= 1; x++)
+      blur += texture(wider, uv + vec2(x, y) * pixel).rgb * float((2 - abs(x)) * (2 - abs(y)));
+  return mix(texture(sharper, uv).rgb, blur / 16.0, spread);
+}
+`, GRADE = `
+// BLOOM, STEP 4. Add the glow on top of the picture:
+//   colour = picture + glow * strength
+
+// COLOR GRADING. Every pixel is changed on its own, in this order.
+vec3 toScreen(vec3 c) {   // squeeze very bright light into what a screen can show
+  c = c * (2.51 * c + 0.03) / (c * (2.43 * c + 0.59) + 0.14);
+  return pow(clamp(c, 0.0, 1.0), vec3(1.0 / 2.2));
+}
+vec3 colorGrade(vec3 c, vec2 fromCentre) {
+  c *= exp2(exposure);                                            // 1. overall brightness
+  c *= vec3(1.0 + 0.30 * warmth, 1.0, 1.0 - 0.30 * warmth);       // 2. warmer or cooler
+  c *= 1.0 - edges * smoothstep(0.2, 1.1, length(fromCentre));    // 3. darker edges
+  c = toScreen(c);
+  c = 0.4 * pow(c / 0.4, vec3(contrast));                         // 4. contrast
+  float gray = dot(c, vec3(0.21, 0.72, 0.07));
+  c = mix(vec3(gray), c, saturation);                             // 5. color strength
+  float dark = (1.0 - gray) * (1.0 - gray);
+  c += tint * (dark - 0.8 * gray);                                // 6. tint shadows one way,
+  return clamp(c, 0.0, 1.0);                                      //    highlights the other
+}
+`;
+const FX = 'uniform sampler2D a, b; uniform vec2 px, out_; uniform float cutoff, spread; out vec4 result;\n';
+const $ = id => document.getElementById(id), cv = $('c'), gl = cv.getContext('webgl2', { antialias: false });
+if (!gl || !gl.getExtension('EXT_color_buffer_float')) { document.body.textContent = 'This demo needs WebGL2.'; throw 0; }
+function program(fs) {
+  const p = gl.createProgram();
+  for (const [t, s] of [[gl.VERTEX_SHADER, HEAD + 'void main(){ gl_Position = vec4(vec2(gl_VertexID & 1, gl_VertexID >> 1) * 4. - 1., 0, 1); }'], [gl.FRAGMENT_SHADER, fs]]) {
+    const o = gl.createShader(t); gl.shaderSource(o, s); gl.compileShader(o); if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(o)); gl.attachShader(p, o);
+  }
+  gl.linkProgram(p); const m = {}; return { p, u: n => n in m ? m[n] : m[n] = gl.getUniformLocation(p, n) };
+}
+
+const uses = 'vec2 uv = gl_FragCoord.xy / out_;';
+const scene = program(SCENE), bright = program(HEAD + FX + BRIGHT + `void main() { ${uses} vec3 s = vec3(0); for (int i = 0; i < 4; i++) s += brightPart(texture(a, uv + (vec2(i & 1, i >> 1) - .5) * px).rgb); result = vec4(s / 4., 1); }`),
+  shrink = program(HEAD + FX + SHRINK + `void main() { ${uses} result = vec4(shrink(a, uv, px), 1); }`), grow = program(HEAD + FX + GROW + `void main() { ${uses} result = vec4(grow(a, b, uv, px), 1); }`),
+  final = program(HEAD + FX + 'uniform float strength, exposure, warmth, contrast, saturation, edges, mid_; uniform vec3 tint; uniform bool bloomOn, gradeOn; uniform int view;\n' + BRIGHT + GRADE + `void main() {
+    ${uses} vec3 c = texture(a, uv).rgb, g = texture(b, uv).rgb * strength; vec2 q = (gl_FragCoord.xy - vec2(out_.x * .5 - mid_, out_.y * .5)) / out_.y; bool on = view != 1 || gl_FragCoord.x > out_.x * .5 - mid_; vec3 o;
+    if (view == 2) o = toScreen(brightPart(c)); else if (view == 3) o = toScreen(g); else { if (bloomOn && on) c += g; o = gradeOn && on ? colorGrade(c, q) : toScreen(c); }
+    if (view == 1) o = mix(o, vec3(1., .82, .4), smoothstep(1.6, .8, abs(gl_FragCoord.x - out_.x * .5 + mid_)));
+    result = vec4(o + (fract(52.9829 * fract(dot(gl_FragCoord.xy, vec2(.06711, .00584)))) - .5) / 255., 1); }`);
+$('src').textContent = BRIGHT + SHRINK + GROW + GRADE;
+// centre x, bottom y, centre z, width, height, depth
+const BOXES = [[-1.6,0,2.2,.5,.5,.5],[-3.8,0,-3,1.6,3.2,1.6],[-1.2,0,-1.3,1.5,1.5,1.5],[1.5,0,-3.4,1.4,2.5,1.4],[3.9,0,-.4,1.5,1.1,1.5],[-4.6,0,1.1,1.3,1.9,1.3],[1.3,0,1.2,1.1,.9,1.1],[4.9,0,-4.4,1.9,2.2,1.9],[.2,0,-6.2,1.8,1.4,1.8],[3.6,0,3.1,1.1,1.6,1.1],[-6.8,0,-5.2,1.9,2.4,1.9],[-7.2,0,-.8,1.4,1,1.4],[-2.6,0,4.7,1,.8,1],[7.2,0,1.4,1.4,2.8,1.4]];
+const WARM = [1, .46, .13], BLUE = [.16, .42, 1], HUES = [WARM, BLUE, WARM, [1, .22, .30], WARM, BLUE, WARM, WARM, BLUE, WARM, WARM, [1, .22, .30], WARM, BLUE]; let lit = [0, 3, 6, 5];
+
+const pc = v => Math.round(v * 100) + '%', sg = v => (v > 0 ? '+' : '') + v.toFixed(1);
+const CTRL = [ // where, key, label, min, max, start, text
+  ['bloom', 'cutoff', 'Cutoff', 0, 4, .8, v => v.toFixed(1)], ['bloom', 'strength', 'Strength', 0, 2, .55, pc], ['bloom', 'spread', 'Size', .1, .95, .72, pc],
+  ['grade', 'exposure', 'Exposure', -2, 2, 0, sg], ['grade', 'contrast', 'Contrast', .5, 2, 1, pc], ['grade', 'saturation', 'Saturation', 0, 2, 1, pc], ['grade', 'warmth', 'Warmth', -1, 1, 0, sg], ['grade', 'hue', 'Tint color', 0, 360, 265, v => Math.round(v) + '°'], ['grade', 'amount', 'Tint amount', 0, 1, 0, pc], ['grade', 'edges', 'Dark edges', 0, 1, 0, pc],
+  ['world', 'power', 'Box light', .5, 12, 3, v => v.toFixed(1)], ['world', 'tilt', 'View angle', 20, 90, 34, v => v > 89 ? 'top' : Math.round(v) + '°']];
+// exposure, contrast, saturation, warmth, tint color, tint amount, dark edges
+const LOOKS = { 'None': [0, 1, 1, 0, 265, 0, 0], 'Lantern': [.3, 1.12, 1.2, .25, 262, .45, .6], 'Moonlit': [.1, 1.15, .65, -.75, 220, .4, .7], 'Teal': [.25, 1.2, 1.25, .1, 185, .6, .5], 'Horror': [-.1, 1.35, .5, -.2, 120, .55, .9], 'Noir': [.4, 1.5, 0, 0, 0, 0, .9] };
+const S = {}, rows = {}; let view = 0, turn = .45, dirty = true, W, H, T = null, clock = 0;
+for (const [w, k, l, a, b, v, f] of CTRL) {
+  S[k] = v; const r = document.createElement('label'); r.className = 'row'; r.innerHTML = `<span>${l}</span><input type="range" min="${a}" max="${b}" step="any"><output></output>`;
+  rows[k] = () => { r.children[1].value = S[k]; r.children[2].textContent = f(S[k]); }; r.children[1].oninput = e => { S[k] = +e.target.value; rows[k](); if (w === 'grade') { mark(''); curve(); } dirty = true; }; $(w).append(r); rows[k]();
+}
+const setView = i => { view = i; [...$('views').children].forEach((b, j) => b.setAttribute('aria-pressed', i === j)); dirty = true; };
+[...$('views').children].forEach((b, i) => b.onclick = () => setView(i)); setView(0);
+const mark = n => [...$('looks').children].forEach(b => b.setAttribute('aria-pressed', b.textContent === n));
+const setLook = n => { ['exposure', 'contrast', 'saturation', 'warmth', 'hue', 'amount', 'edges'].forEach((k, i) => { S[k] = LOOKS[n][i]; rows[k](); }); $('gradeOn').checked = true; mark(n); curve(); dirty = true; };
+for (const n in LOOKS) { const b = document.createElement('button'); b.textContent = n; b.onclick = () => setLook(n); $('looks').append(b); }
+for (const k of ['bloomOn', 'gradeOn', 'move']) $(k).onchange = () => { curve(); dirty = true; };
+const tint = () => { const f = n => { const k = (n + S.hue / 30) % 12; return .5 - .5 * Math.max(-1, Math.min(k - 3, 9 - k, 1)); }, c = [f(0), f(8), f(4)], m = (c[0] + c[1] + c[2]) / 3; return c.map(v => (v - m) * .24 * S.amount); };
+/* The same grading maths as the shader, drawn as a graph for gray input. */
+function curve() {
+  const c = $('curve'), d = Math.min(devicePixelRatio || 1, 2), w = c.width = (c.clientWidth || 226) * d, h = c.height = 84 * d, g = c.getContext('2d'), t = tint(), on = $('gradeOn').checked, y = v => h - 4 * d - v * (h - 8 * d);
+  const scr = v => { v = v * (2.51 * v + .03) / (v * (2.43 * v + .59) + .14); return Math.min(1, Math.max(0, v)) ** (1 / 2.2); };
+  g.setLineDash([4 * d, 4 * d]); g.strokeStyle = '#777'; g.lineWidth = d; g.beginPath(); g.moveTo(0, y(0)); g.lineTo(w, y(1)); g.stroke(); g.setLineDash([]); g.globalCompositeOperation = 'lighter'; g.lineWidth = 2 * d;
+  const lin = []; for (let i = 0, x = 0; i <= 100; i++) { while (scr(x) < i / 100 * .985 && x < 12) x += .002 + x * .01; lin.push(x); }
+  for (let k = 0; k < 3; k++) { g.strokeStyle = ['#f33', '#3f3', '#46f'][k]; g.beginPath(); lin.forEach((x, i) => { const v = [0, 1, 2].map(j => { let q = scr(x * 2 ** S.exposure * [1 + .3 * S.warmth, 1, 1 - .3 * S.warmth][j]); return .4 * (q / .4) ** S.contrast; }), gray = v[0] * .21 + v[1] * .72 + v[2] * .07; let o = gray + (v[k] - gray) * S.saturation + t[k] * ((1 - gray) ** 2 - .8 * gray); if (!on) o = i / 100; g.lineTo(i / 100 * w, y(Math.min(1, Math.max(0, o)))); }); g.stroke(); }
+}
+function target(w, h) {
+  const f = gl.createFramebuffer(), t = gl.createTexture(); w = Math.max(1, w); h = Math.max(1, h); gl.bindTexture(gl.TEXTURE_2D, t); gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA16F, w, h); for (const [p, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, p, v);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, f); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0); return { f, t, w, h };
+}
+function resize() {
+  const d = Math.min(devicePixelRatio || 1, 2), s = Math.min(1, Math.sqrt(2e6 / (innerWidth * innerHeight * d * d))); W = cv.width = Math.round(innerWidth * d * s); H = cv.height = Math.round(innerHeight * d * s);
+  if (T) for (const x of [T.scene, ...T.down, ...T.up]) { gl.deleteTexture(x.t); gl.deleteFramebuffer(x.f); } T = { scene: target(W, H), down: [], up: [] }; const n = Math.max(3, Math.floor(Math.log2(H / 7))); for (let i = 1; i <= n; i++) { T.down.push(target(W >> i, H >> i)); if (i < n) T.up.push(target(W >> i, H >> i)); } dirty = true;
+}
+const ZOOM = Math.tan(15 * Math.PI / 180);
+function camera() {
+  const a = Math.min(S.tilt, 89.9) * Math.PI / 180, c = Math.cos(a), s = Math.sin(a), x = Math.sin(turn), z = Math.cos(turn), D = innerWidth < innerHeight ? 25 : 18, at = [-.3, .4, -.6];
+  return { eye: [at[0] + x * c * D, at[1] + s * D, at[2] + z * c * D], ahead: [-x * c, -s, -z * c], right: [z, 0, -x], up: [-x * s, c, -z * s], shift: innerWidth > 760 && $('panel').open ? 250 / innerHeight : 0 };
+}
+const boxes = () => BOXES.map((b, i) => i ? [b[0], b[1] + b[4] / 2, b[2]] : [-1.1 + 2.9 * Math.sin(clock * .55), .55 + .12 * Math.sin(clock * 1.7), 2.55 + .35 * Math.cos(clock * .55)]);
+/* Which box is under the mouse, using the same maths as the scene shader. */
+function boxAt(px, py) {
+  const c = camera(), qx = ((px * 2 - innerWidth) / innerHeight + c.shift) * ZOOM, qy = (innerHeight - py * 2) / innerHeight * ZOOM, d = c.ahead.map((v, i) => v + c.right[i] * qx + c.up[i] * qy + 1e-6), m = boxes(); let t = 1e4, id = -1;
+  BOXES.forEach((b, j) => { const h = [b[3] / 2, b[4] / 2, b[5] / 2]; let lo = -1e9, hi = 1e9; for (let i = 0; i < 3; i++) { const a = (m[j][i] - c.eye[i]) / d[i], r = Math.abs(h[i] / d[i]); lo = Math.max(lo, a - r); hi = Math.min(hi, a + r); } if (lo > 0 && lo < hi && lo < t) { t = lo; id = j; } }); return id;
+}
+let down = null;
+cv.onpointerdown = e => { cv.setPointerCapture(e.pointerId); down = [e.clientX, e.clientY, turn, S.tilt, 0]; };
+cv.onpointermove = e => { if (!down) return; const dx = e.clientX - down[0], dy = e.clientY - down[1]; if (Math.hypot(dx, dy) > 5) down[4] = 1; if (down[4]) { turn = down[2] - dx * .006; S.tilt = Math.min(90, Math.max(20, down[3] + dy * .2)); rows.tilt(); dirty = true; } };
+cv.onpointerup = e => { if (down && !down[4]) { const i = boxAt(e.clientX, e.clientY); if (i >= 0) { if (lit.includes(i)) lit = lit.filter(x => x !== i); else { lit.push(i); if (lit.length > 5) lit.shift(); } dirty = true; } } down = null; }; // at most five glow at once
+$('panel').ontoggle = () => { curve(); dirty = true; }; addEventListener('resize', resize);
+
+function draw() {
+  const c = camera(), m = boxes(), bind = (i, t) => { gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, t); };
+  const run = (p, to, a, b, set) => { gl.bindFramebuffer(gl.FRAMEBUFFER, to ? to.f : null); const w = to ? to.w : W, h = to ? to.h : H; gl.viewport(0, 0, w, h); gl.useProgram(p.p); gl.uniform1i(p.u('a'), 0); gl.uniform1i(p.u('b'), 1); if (a) { bind(0, a.t); gl.uniform2f(p.u('px'), 1 / a.w, 1 / a.h); } else bind(0, null); bind(1, b ? b.t : null); gl.uniform2f(p.u('out_'), w, h); gl.uniform1f(p.u('cutoff'), S.cutoff); gl.uniform1f(p.u('spread'), S.spread); if (set) set(p); gl.drawArrays(gl.TRIANGLES, 0, 3); };
+  run(scene, T.scene, null, null, p => {
+    for (const k of ['eye', 'right', 'up', 'ahead']) gl.uniform3fv(p.u(k), c[k]); gl.uniform2f(p.u('size'), W, H); gl.uniform1f(p.u('zoom'), ZOOM); gl.uniform1f(p.u('shift'), c.shift); gl.uniform3fv(p.u('mid'), m.flat()); gl.uniform3fv(p.u('half_'), BOXES.flatMap(b => [b[3] / 2, b[4] / 2, b[5] / 2]));
+    gl.uniform3fv(p.u('glow'), BOXES.flatMap((_, i) => lit.includes(i) ? HUES[i].map(v => v * S.power) : [0, 0, 0])); const L = [0, 1, 2, 3, 4].map(j => lit[j] ?? -1), area = i => Math.min(1.6, .35 + BOXES[i][3] * BOXES[i][4] * .5);
+    gl.uniform1iv(p.u('lampBox'), L); gl.uniform3fv(p.u('lampAt'), L.flatMap(i => i < 0 ? [0, 0, 0] : m[i])); gl.uniform3fv(p.u('lampColor'), L.flatMap(i => i < 0 ? [0, 0, 0] : HUES[i].map(v => v * S.power * area(i) * .55)));
+  });
+  run(bright, T.down[0], T.scene); for (let i = 1; i < T.down.length; i++) run(shrink, T.down[i], T.down[i - 1]);
+  let wide = T.down[T.down.length - 1]; for (let i = T.up.length - 1; i >= 0; i--) { const w = wide; run(grow, T.up[i], T.down[i], w, p => gl.uniform2f(p.u('px'), 1 / w.w, 1 / w.h)); wide = T.up[i]; }
+  run(final, null, T.scene, wide, p => { for (const k of ['exposure', 'warmth', 'contrast', 'saturation', 'edges']) gl.uniform1f(p.u(k), S[k]); gl.uniform1f(p.u('strength'), S.strength); gl.uniform3fv(p.u('tint'), tint()); gl.uniform1i(p.u('bloomOn'), $('bloomOn').checked); gl.uniform1i(p.u('gradeOn'), $('gradeOn').checked); gl.uniform1i(p.u('view'), view); gl.uniform1f(p.u('mid_'), c.shift * H * .5); });
+}
+let last = 0;
+function loop(now) { // only redraws when something moves or changes
+  const dt = Math.min(.05, (now - last) / 1000); last = now; if ($('move').checked) { clock += dt; dirty = true; }
+  if (dirty) { dirty = false; draw(); } requestAnimationFrame(loop);
+}
+if (innerWidth <= 760) $('panel').open = false; resize(); setLook('Lantern'); requestAnimationFrame(loop);
+</script>
+</body>
+</html>
