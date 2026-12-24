@@ -1,0 +1,462 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Top-Down Snow Shader</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #1b2430; font: 13px/1.4 system-ui, sans-serif; color: #f1f2e8; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  #gl { touch-action: none; cursor: crosshair; }
+  #overlay { pointer-events: none; }
+  #panel { position: fixed; top: 12px; right: 12px; width: 236px; max-height: calc(100% - 24px); overflow: auto; background: rgba(18,27,40,.87); border-radius: 8px; padding: 12px; }
+  #panel summary { cursor: pointer; font-weight: 600; }
+  #tools { display: grid; grid-template-columns: repeat(2,1fr); gap: 4px; margin: 10px 0 6px; }
+  #actions { display: grid; grid-template-columns: repeat(2,1fr); gap: 4px; margin: 8px 0; }
+  button, select { font: inherit; color: inherit; background: #2a3a50; border: 1px solid #46597a; border-radius: 5px; padding: 6px 4px; cursor: pointer; }
+  button:hover { background: #36496a; }
+  button[aria-pressed=true] { background: #e3edf8; color: #14202f; border-color: #e3edf8; }
+  button:disabled { opacity: .45; cursor: default; }
+  :focus-visible { outline: 2px solid #8fc3f0; outline-offset: 1px; }
+  #hint { min-height: 36px; margin: 0 0 8px; color: #b9c7d8; }
+  .row { display: grid; grid-template-columns: 92px 1fr; align-items: center; gap: 8px; margin: 5px 0; }
+  .row[hidden] { display: none; }
+  .row input { width: 100%; accent-color: #8fc3f0; }
+  .check { display: flex; gap: 6px; align-items: center; margin: 8px 0; cursor: pointer; }
+  .check input { accent-color: #8fc3f0; }
+  #fps { margin-top: 8px; color: #b9c7d8; font-variant-numeric: tabular-nums; }
+  #err { position: fixed; inset: 0; display: none; place-content: center; padding: 24px; white-space: pre-wrap; background: #1b2430; }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<canvas id="overlay"></canvas>
+<details id="panel" open>
+  <summary>Snow controls</summary>
+  <div id="tools">
+    <button data-tool="walk" style="grid-column:span 2">Walk</button>
+    <button data-tool="press">Tracks</button><button data-tool="plow">Plow</button>
+    <button data-tool="add">Pour snow</button><button data-tool="melt">Melt</button>
+  </div>
+  <p id="hint"></p>
+  <div id="drawopts">
+    <label class="row"><span>Stroke size</span><input type="range" id="size" min="0.08" max="1" step="0.01" value="0.35"></label>
+    <label class="row" id="kindRow"><span>Track type</span><select id="kind"><option value="0">Boots</option><option value="1">Paws</option><option value="2">Deer</option><option value="3">Tyres</option><option value="4">Sled</option></select></label>
+    <label class="check"><input type="checkbox" id="additive" checked> Keep earlier strokes</label>
+  </div>
+  <div id="actions"><button id="undo" disabled>Undo stroke</button><button id="fresh">Fresh snow</button><button id="bare">Bare ground</button><button id="reset">Reset scene</button></div>
+  <div id="sliders"></div>
+  <label class="row"><span>Quality</span><select id="quality"><option value="0">Low</option><option value="1" selected>Medium</option><option value="2">High (retina)</option></select></label>
+  <div id="fps"></div>
+</details>
+<div id="err"></div>
+<script>
+'use strict';
+/* HOW IT WORKS
+   base  - the ground under the snow: soil, stones, boulders, a log and a frozen pond
+   snow  - depth (r) and how packed it is (g), about 6 mm per texel
+   Every step, snow steeper than it can hold slides downhill, wind carries loose snow
+   from exposed spots into hollows, and snowfall builds up. Brushes edit the same map.
+   The picture is one ray per pixel into that height map, with traced sun shadows.
+   One unit is one metre. Screen up is -z, height is +y.                          */
+
+const FIELD = [13, 6.5], HALF = 2.6, SIM = [2048, 1024], STRAWS = 2600, PUFFS = 2048;
+
+const HEAD = `#version 300 es
+precision highp float; precision highp int; precision highp sampler2D;
+uniform vec3 uView,uSun,uSunCol; uniform vec2 uWO,uWDir; uniform float uTime,uWind,uPix,uDeep; uniform mat4 uVP;
+uniform sampler2D uNoise,uBase,uSnow,uSurf,uSoft;
+const vec2 FIELD=vec2(${FIELD.map(x => x.toFixed(1))}); const float DX=${FIELD[0] / SIM[0]};
+float sat(float x){ return clamp(x,0.,1.); }
+vec2 fuv(vec2 p){ return p/FIELD+.5; }
+float h1(vec2 p){ vec3 q=fract(p.xyx*.1031); q+=dot(q,q.yzx+33.33); return fract((q.x+q.y)*q.z); }
+vec2 h2(vec2 p){ return vec2(h1(p),h1(p+37.7)); }
+float clouds(vec2 p){ return mix(.6,1.,smoothstep(.36,.54,textureLod(uNoise,(p-uWO*.8)/38.+.13,0.).g)); }
+`;
+const TRI_VS = `#version 300 es
+out vec2 uv; void main(){ vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); uv=p; gl_Position=vec4(p*2.-1.,1.,1.); }`;
+const NOISE_FS = `#version 300 es
+precision highp float; in vec2 uv; out vec4 o;
+float h(vec2 p,float P){ p=mod(p,P)+P*1.7; vec3 q=fract(p.xyx*.1031); q+=dot(q,q.yzx+33.33); return fract((q.x+q.y)*q.z); }
+float n(vec2 p,float P){ vec2 i=floor(p),f=fract(p); f=f*f*f*(f*(f*6.-15.)+10.); return mix(mix(h(i,P),h(i+vec2(1,0),P),f.x),mix(h(i+vec2(0,1),P),h(i+vec2(1,1),P),f.x),f.y); }
+float fb(vec2 u,float P){ float a=.52,s=0.; for(int i=0;i<5;i++){ s+=a*n(u*P,P); P*=2.; a*=.5; } return s; }
+void main(){ o=vec4(fb(uv,4.),fb(uv+.5,5.),0,1); }`;
+
+// Ground under the snow. r: height, g: material (0 soil, 1 rock, 2 ice, 3 wood), b: variation
+const BASE_FS = HEAD + `
+in vec2 uv; out vec4 o;
+void main(){
+  vec2 p=(uv-.5)*FIELD; float n=texture(uNoise,p/7.).r,m=texture(uNoise,p/1.7+.3).g,f=texture(uNoise,p/.45).r;
+  float h=(n-.5)*.16+(m-.5)*.05+(f-.5)*.012, mat=0., v=f;
+  vec2 q=p*5.,i=floor(q); for(int y=-1;y<2;y++)for(int x=-1;x<2;x++){ vec2 g=i+vec2(x,y),r=h2(g); if(h1(g+7.)>.16) continue;   // pebbles
+    vec2 d=q-g-r; float an=atan(d.y,d.x),R=(.14+.28*r.x)*(1.+.12*sin(an*3.+r.y*20.)),k=1.-dot(d,d)/(R*R); if(k>0.){ h+=sqrt(k)*R*.14; mat=1.; v=r.y; } }
+  // boulders: position, radius, height
+  vec4 B[7]=vec4[7](vec4(-3.35,-1.35,.50,.44),vec4(-2.72,-1.02,.27,.25),vec4(3.0,1.35,.40,.36),vec4(-.6,1.75,.24,.22),vec4(3.6,-1.9,.30,.28),vec4(-4.7,1.0,.34,.30),vec4(5.1,-.6,.45,.4));
+  for(int k=0;k<7;k++){ vec2 d=p-B[k].xy; float s=float(k)*1.7; d=mat2(cos(s),sin(s),-sin(s),cos(s))*d*vec2(1.,1.22);
+    float w=(texture(uNoise,p/.9+s).r-.5)*.42+(texture(uNoise,p/.28+s).g-.5)*.12, r=length(d)/B[k].z+w, k2=1.-r*r;
+    if(k2>0.){ float t=B[k].w*1.35*(1.-pow(1.-min(k2*1.25,1.),2.2))*(.85+.6*(texture(uNoise,p/.6+s).g-.5)); t+=(texture(uNoise,p/.17).r-.5)*.02; if(t>.012){ h+=t; mat=1.; v=fract(s*3.1)*.6+.4*f; } } }
+  // fallen log
+  vec2 a=vec2(-2.1,.85),b=vec2(-.35,.42),ba=b-a; float t=sat(dot(p-a,ba)/dot(ba,ba)); vec2 e=p-a-ba*t; float side=dot(e,vec2(-ba.y,ba.x))/length(ba),along=dot(p-a,ba)/length(ba);
+  float R=.135-.025*t+.012*(texture(uNoise,vec2(along/1.5,side/.4)).r-.5), over=max(-along,along-length(ba));
+  if(abs(side)<R&&over<0.){ float an=asin(side/R); h=max(h,.02+sqrt(R*R-side*side)*1.55+.012*abs(sin(an*9.+6.*texture(uNoise,vec2(along/.9,an*.2)).r))-.006); mat=3.; v=texture(uNoise,vec2(along/.8,an*.35)).g; }
+  // frozen pond
+  vec2 c=(p-vec2(1.55,-.55))*vec2(.72,1.); float pd=length(c)-1.02+(texture(uNoise,p/4.).g-.5)*.9;
+  float bank=smoothstep(.0,.34,pd); if(mat<.5||pd<.05){ h=mix(-.10,h,bank); if(pd<.035){ mat=2.; v=pd; h=-.10; } }
+  o=vec4(h,mat,v,1.);
+}`;
+
+const SIM_FS = HEAD + `
+uniform float uFall; out vec2 o; const float DT=1./60.;
+ivec2 C(ivec2 i){ return clamp(i,ivec2(0),ivec2(${SIM[0] - 1},${SIM[1] - 1})); }
+float carry(ivec2 i,ivec2 up,vec2 s){                       // loose snow the wind lifts here
+  float h=texelFetch(uBase,C(i),0).r+s.r, u=texelFetch(uSurf,C(i-up),0).r; return .00011*uWind*uWind*sat(1.-s.g*1.15)*sat(s.r*60.)*sat(.35+(h-u)*9.); }
+void main(){
+  ivec2 i=ivec2(gl_FragCoord.xy); vec2 s=texelFetch(uSnow,i,0).rg; vec2 p=(gl_FragCoord.xy/vec2(${SIM})-.5)*FIELD;
+  float h=texelFetch(uBase,i,0).r+s.r, gain=0., mixc=0.;
+  for(int y=-1;y<2;y++)for(int x=-1;x<2;x++){ if(x==0&&y==0) continue; ivec2 j=C(i+ivec2(x,y)); vec2 n=texelFetch(uSnow,j,0).rg; float dh=texelFetch(uBase,j,0).r+n.r-h;
+    float dist=length(vec2(x,y))*DX, c=.5*(s.g+n.g), crumb=.55+.9*textureLod(uNoise,(gl_FragCoord.xy+vec2(j)+.5)/420.,0.).g, thr=mix(.95,3.6,c)*crumb*dist;
+    float f=max(abs(dh)-thr,0.)*.06; if(dh>0.){ f=min(f,n.r*.11); gain+=f; mixc+=f*n.g; } else { f=min(f,s.r*.11); gain-=f; mixc-=f*s.g; }
+    gain+=clamp(dh,-.004,.004)*(1.-c)*.0016*step(.004,min(s.r,n.r)); }
+  float nd=max(s.r+gain,0.), g=s.g; if(nd>1e-5) g=clamp((s.r*s.g+mixc)/nd,0.,1.); 
+  ivec2 sx=ivec2(uWDir.x>0.?1:-1,0), sy=ivec2(0,uWDir.y>0.?1:-1), up=ivec2(uWDir*22.);
+  float q=carry(i,up,s), qx=carry(i-sx,up,texelFetch(uSnow,C(i-sx),0).rg), qy=carry(i-sy,up,texelFetch(uSnow,C(i-sy),0).rg);
+  float d=clamp(((qx-q)*abs(uWDir.x)+(qy-q)*abs(uWDir.y))/DX*DT,-nd,.003); nd+=d; if(d>0.) g*=1.-sat(d*90.);
+  float fall=uFall*DT*.0075*(.6+.8*texture(uNoise,p/2.3).r)*(1.-smoothstep(uDeep*1.1,uDeep*2.4,s.r)); nd+=fall; g*=1.-sat(fall*55.);
+  o=vec2(nd,g);
+}`;
+const SURF_FS = HEAD + `out vec4 o; void main(){ ivec2 i=ivec2(gl_FragCoord.xy); vec4 b=texelFetch(uBase,i,0); vec2 s=texelFetch(uSnow,i,0).rg; o=vec4(b.r+s.r,s.r,s.g,b.r); }`;
+const SOFT_FS = `#version 300 es
+precision highp float; in vec2 uv; out vec4 o; uniform sampler2D uA; uniform vec2 uPxl; uniform float uW;
+void main(){ float s=0.,w=0.; for(int y=-3;y<4;y++)for(int x=-3;x<4;x++){ float k=exp(-float(x*x+y*y)*.16); s+=texture(uA,uv+vec2(x,y)*uPxl*uW).r*k; w+=k; } o=vec4(s/w,0,0,1); }`;
+const FILL_FS = HEAD + `
+in vec2 uv; out vec2 o;
+void main(){ vec2 p=(uv-.5)*FIELD; vec4 b=texture(uBase,uv); if(uDeep<=0.){ o=vec2(0); return; }
+  float n=texture(uNoise,p/5.+.2).g,m=texture(uNoise,(p-uWDir*dot(p,uWDir)*.55)/2.1).r, top=uDeep*(.62+.9*n+.35*m)+.02;
+  float ex=max(b.r-.05,0.); float d=max(top+.05-max(b.r,-.03),0.); d=max(d,.10*smoothstep(.10,.30,ex)*smoothstep(.36,.56,texture(uNoise,p/1.1).g)); o=vec2(d,0.); }`;
+
+// Brushes. 0 pour, 1 plow, 2 press tracks, 3 melt, 4 wade, 5 clod
+const STAMP_FS = HEAD + `
+uniform vec2 uA,uB,uDir; uniform float uR,uAmt,uDist,uSide; uniform int uMode,uKind; out vec2 o;
+float el(vec2 p,vec2 c,vec2 r){ p=(p-c)/r; return (length(p)-1.)*min(r.x,r.y); }
+float smin(float a,float b,float k){ float h=sat(.5+.5*(b-a)/k); return mix(b,a,h)-k*h*(1.-h); }
+void main(){
+  vec2 s=texelFetch(uSnow,ivec2(gl_FragCoord.xy),0).rg, p=(gl_FragCoord.xy/vec2(${SIM})-.5)*FIELD, ba=uB-uA; float L=length(ba);
+  float k=sat(dot(p-uA,ba)/max(L*L,1e-7)); vec2 e=p-uA-ba*k; float l=length(e), n=textureLod(uNoise,p/.8,0.).r-.5, n2=textureLod(uNoise,p/.17,0.).g-.5;
+  if(uMode==0){ float d=l/uR; float w=exp(-d*d*2.6)*smoothstep(1.15,.8,d); s.g*=1.-sat(w*uAmt*24.); s.r=min(s.r+w*uAmt*(1.+n*1.2+n2*.9),max(s.r,uDeep*1.2+.35)); }
+  else if(uMode==1){
+    float r=uR*(1.+n*.10+n2*.08), in_=smoothstep(r,r*.80,l); float keep=.012+.014*sat(n2+.5); float x=l-r;
+    if(x<0.){ float t=mix(s.r,min(s.r,keep),in_); if(t<s.r-1e-4) s.g=max(s.g,.72*in_); s.r=t; }
+    else if(x<uR*.55){ vec2 nrm=e/max(l,1e-4); float into=max(r-x*1.8,0.); vec2 was=textureLod(uSnow,fuv(p-e+nrm*into),0.).rg; float lost=max(was.r-.03,0.);
+      float sd=L>1e-4?abs(dot(nrm,vec2(-ba.y,ba.x)/L)):1.; float ring=smoothstep(uR*.55,uR*.2,x)*(1.+n2*1.6);
+      float add=lost*.85*ring*mix(.10,1.,sd*sd); s.r=min(s.r+add,max(s.r,uDeep*1.25+.25)); s.g=mix(s.g,.30,sat(add*14.)); } }
+  else if(uMode==2){
+    vec2 q=vec2(dot(p-uA,vec2(-uDir.y,uDir.x)),dot(p-uA,uDir)); float z=uR/.35, d=9., tread=0.; 
+    if(uKind<3){ q=q/z; q.x*=uSide;
+      if(uKind==0){ d=smin(el(q,vec2(.004,.055),vec2(.054,.092)),el(q,vec2(0,-.088),vec2(.041,.052)),.045); tread=.5+.5*sin(q.y*230.+3.*cos(q.x*60.)); }
+      else if(uKind==1){ d=el(q/1.45,vec2(0,-.018),vec2(.036,.029)); for(int i=0;i<4;i++){ float a=(float(i)-1.5); d=min(d,el(q/1.45,vec2(a*.027,.034-.009*a*a+.004),vec2(.0125,.019))); } }
+      else { q.x=abs(q.x)-.020-.10*max(q.y,0.)*.4; d=el(q,vec2(0),vec2(.0145,.047)); d=min(d,el(q,vec2(.006,-.066),vec2(.009,.010))); }
+      d*=z; }
+    else { float y=uDist+q.y; if(q.y>-.02&&q.y<L+.02){ float a=abs(q.x);
+      if(uKind==3){ float c=(a-.36*z)/z; d=(abs(c)-.085)*z; float ch=fract((y/z+abs(c)*.55)/.052); tread=smoothstep(.30,.42,ch)*smoothstep(1.,.88,ch)*step(.010,abs(c)); }
+      else { d=(abs(a-.20*z)-.020*z); } } }
+    d+=n2*.010; float m=smoothstep(.006,-.007,d), soft=smoothstep(.02,.09,s.r), fresh=1.-smoothstep(.48,.80,s.g);
+    float rim=exp(-pow((d-.017)/.013,2.))*(1.-m)*(1.-smoothstep(.0,.34,s.g))*soft; s.r+=rim*(.016+.022*(n+n2+.4)); s.g=max(s.g,.35*step(.15,rim)*rim);
+    tread*=smoothstep(-.004,-.018,d); s.r*=1.-m*fresh*(.54-.15*tread)*mix(.4,1.,soft); s.g=max(s.g,m*(.95-.15*tread)); }
+  else if(uMode==4){ // legs shove through: two furrows with a ridge between, spoil heaped along both sides
+    float R=uR*(1.+n*.30+n2*.22), side=abs(dot(e,vec2(-uDir.y,uDir.x)))/uR; float n3=textureLod(uNoise,p/.43+.6,0.).r-.5; float ridge=.27*exp(-side*side*20.)+.05*n2+.24*n3; float x=l-R;
+    if(x<0.){ float t=uDeep*(mix(.27,1.12,smoothstep(.42,1.,l/R))+ridge*smoothstep(1.,.6,l/R)); if(t<s.r){ s.g=max(s.g,.46*smoothstep(0.,.05,s.r-t)); s.r=t; } }
+    else if(x<uR*.75){ vec2 nrm=e/max(l,1e-4); float into=max(R-x*1.33,0.); float was=textureLod(uSnow,fuv(p-e+nrm*into),0.).r, lost=max(was-uDeep*mix(.27,1.12,smoothstep(.42,1.,into/R)),0.);
+      float sd=L>1e-4?abs(dot(nrm,vec2(-ba.y,ba.x)/L)):1., clump=max(.75+.55*smoothstep(-.12,.20,n2)+2.6*n3+1.2*n,.1); float add=lost/(1.+lost*1.6)*.80*smoothstep(uR*.75,uR*.12,x)*clump*mix(.06,1.,sd*sd);
+      s.r=min(s.r+add,max(s.r,uDeep*1.15+.17)); s.g=mix(s.g,.34,sat(add*12.)); } }
+  else if(uMode==5){ float d=l/(uR*(1.+n2*.9)); if(d<1.){ s.r+=sqrt(1.-d*d)*uR*.95; s.g=max(s.g,.62); } }
+  else { float w=smoothstep(uR,uR*.45,l+(n+n2*.5)*uR*.5); s.r=max(s.r-w*uAmt,0.); s.g=max(s.g,w*.55*sat(s.r*40.)); }
+  o=s;
+}`;
+
+const SCENE_FS = HEAD + `
+uniform vec2 uHalf; uniform float uTan,uSpark; uniform int uSteps; in vec2 uv; out vec4 o;
+float H(vec2 p){ return textureLod(uSurf,fuv(p),0.).r; }
+float bump(vec2 p,float loose,float chunk){
+  vec2 w=vec2(dot(p,uWDir),dot(p,vec2(-uWDir.y,uWDir.x))); float a=texture(uNoise,p/2.6).r, x=w.x*34.+a*26.+sin(w.y*4.+a*9.)*1.2;
+  float rip=pow(.5+.5*sin(x),1.6)*smoothstep(.40,.58,texture(uNoise,p/4.1+.4).g);
+  return rip*.0065*loose*loose+texture(uNoise,p/.62).r*(.010+.022*chunk)+texture(uNoise,mat2(.8,.6,-.6,.8)*p/.37+.2).g*(.0040+.012*chunk); }
+vec3 sky(vec3 r){ float t=sat(r.y); return mix(vec3(.80,.86,.95),vec3(.20,.38,.75),pow(t,.6)); }
+void main(){
+  vec2 g=vec2(uv.x*2.-1.,1.-uv.y*2.)*uHalf; g.y-=uDeep*1.15*uTan; float y=0.;
+  if(uTan>.001){ float hi=uDeep*1.3+.8,lo=-.12,st=(hi-lo)/float(uSteps),pv=hi; y=lo;                       // march down the view ray
+    for(int i=1;i<=uSteps;i++){ float c=hi-st*float(i); if(H(g+vec2(0,c*uTan))>=c){ float a=c,b=pv; for(int k=0;k<5;k++){ float m=.5*(a+b); if(H(g+vec2(0,m*uTan))>=m) a=m; else b=m; } y=.5*(a+b); break; } pv=c; } }
+  vec2 p=g+vec2(0,y*uTan); if(uTan<=.001) y=H(p);
+  vec4 s=textureLod(uSurf,fuv(p),0.), b=textureLod(uBase,fuv(p),0.); float depth=s.g,pack=s.b; vec2 e=vec2(DX*1.1,0.);
+  vec2 gr=vec2(H(p+e.xy)-H(p-e.xy),H(p+e.yx)-H(p-e.yx))/(2.*e.x);
+  mat2 M=mat2(.8,.6,-.6,.8); float grain=.5*texture(uNoise,M*p/.71).g+.5*texture(uNoise,p/.47).r, cover=smoothstep(.002,.013,depth+(grain-.5)*.012), loose=sat(1.-pack*1.4)*smoothstep(.02,.07,depth), chunk=smoothstep(.12,.32,pack)*(1.-smoothstep(.45,.7,pack));
+  float be=.0045,b0=bump(p,loose,chunk); vec2 bg=vec2(bump(p+vec2(be,0),loose,chunk)-b0,bump(p+vec2(0,be),loose,chunk)-b0)/be;
+  int mat=int(texelFetch(uBase,ivec2(fuv(p)*vec2(${SIM})),0).g+.5);
+  vec3 Ng=normalize(vec3(-gr.x,1.,-gr.y)); vec3 N=normalize(vec3(-gr-bg*mix(mat==2?0.:1.2,.85,cover),1.).xzy);
+  // sun shadow, traced through the height map; softer further from the edge that casts it
+  float sl=uSun.y/length(uSun.xz), occ=0., jit=fract(52.9829*fract(dot(gl_FragCoord.xy,vec2(.06711,.00584)))); vec2 sd=normalize(uSun.xz); float far=min((uDeep+.45)/sl,2.6);
+  for(int i=0;i<44;i++){ float t=(float(i)+.35+jit*.5)/44.; t=t*t*far+DX*1.2; if(y+sl*t>uDeep*1.3+.8) break; float over=H(p+sd*t)-y-sl*t-.0015; occ=max(occ,over/(.012+t*.13)); if(occ>1.) break; }
+  float sh=1.-sat(occ); sh*=clouds(p);
+  float a1=textureLod(uSoft,fuv(p),0.).r-s.r, a2=textureLod(uSoft2,fuv(p),0.).r-s.r; 
+  float ao=1./(1.+max(a1,0.)*11.+max(a2,0.)*4.), lift=sat(-a1*12.);
+  vec3 V=uView,Hh=normalize(uSun+V); float nl=dot(N,uSun);
+  // ground
+  vec3 alb; float gloss=0.; float c0=texture(uNoise,p/.37).g,c1=texture(uNoise,p/2.9).r;
+  if(mat==1) alb=mix(vec3(.10,.095,.09),vec3(.25,.24,.225),b.b)*(.55+.9*c0)*mix(vec3(1),vec3(.75,.9,.5),smoothstep(.5,.64,c1)*.7);
+  else if(mat==3) alb=mix(vec3(.055,.036,.024),vec3(.20,.14,.095),smoothstep(.3,.7,b.b))*(.6+.8*c0);
+  else { alb=mix(vec3(.050,.038,.026),vec3(.125,.095,.060),smoothstep(.35,.65,c1))*(.5+c0);
+    for(int k=0;k<5;k++){ float an=float(k*k)*.47+float(k)*.9+.4; vec2 q=mat2(cos(an),sin(an),-sin(an),cos(an))*p*vec2(8.,70.)+float(k)*17.,i=floor(q),f=fract(q); float r=h1(i+float(k)*9.);
+      if(r<.13) alb=mix(alb,mix(vec3(.17,.135,.065),vec3(.10,.115,.045),fract(r*70.)),smoothstep(.5,.3,abs(f.y-.5+(f.x-.5)*.3))*smoothstep(0.,.12,f.x)*smoothstep(1.,.85,f.x)*.8); } }
+  float near=smoothstep(.0,.05,textureLod(uSoft,fuv(p),0.).r-b.r); alb*=mix(1.,.55,near*step(float(mat),1.5)); gloss=near*.5;             // damp next to snow
+  vec3 amb=mix(vec3(.34,.39,.47),vec3(.42,.55,.80),N.y*.5+.5)*.80;
+  vec3 col=alb*(uSunCol*sh*sat(nl)+amb*ao); col+=uSunCol*sh*gloss*pow(sat(dot(N,Hh)),40.)*.25;
+  if(mat==2){ // ice: cracks and bubbles sit below the surface, so shift them against the view
+    vec2 q=p-vec2(0.,.03); float w1=texture(uNoise,q/1.6).r,w2=texture(uNoise,q/.55+.4).g;
+    float cr=smoothstep(.012,.0,abs(texture(uNoise,q/3.3+.17).r-.5)*.55)+.7*smoothstep(.008,.0,abs(texture(uNoise,q/2.1+.6).g-.5)*.5); vec2 q2=p-vec2(0.,.075); float deep=smoothstep(.03,.0,abs(texture(uNoise,q2/3.3+.17).r-.5));
+    vec2 bi=floor(q*26.),bf=fract(q*26.)-.5; float bub=step(h1(bi),.20*smoothstep(.45,.6,w1))*smoothstep(.34,.22,length(bf-(h2(bi)-.5)*.4))*(.4+.6*h1(bi+3.));
+    vec3 ic=mix(vec3(.018,.060,.085),vec3(.075,.18,.22),smoothstep(.3,.7,w1*.6+w2*.4)); ic+=vec3(.10,.20,.24)*deep*.5+vec3(.40,.52,.58)*(cr*.7+bub*.5);
+    vec3 n=normalize(vec3((w1-.5)*.05+(w2-.5)*.03,1.,(w2-.5)*.05)); float fr=.03+.97*pow(1.-sat(dot(n,V)),5.); vec3 r=reflect(-V,n);
+    col=ic*(uSunCol*mix(.25,1.,sh)*sat(uSun.y)*.8+amb*1.1*ao)+sky(r)*(fr+.05)+uSunCol*sh*pow(sat(dot(n,Hh)),600.)*3.; 
+    col=mix(col,vec3(.55,.62,.70)*(uSunCol*sh*sat(uSun.y)+amb),.30*smoothstep(.45,.62,texture(uNoise,p/1.1-uWDir*.2).g+(grain-.5)*.3)); }
+  // snow: light wraps round and bleeds into shadow, red absorbed first, so hollows turn blue
+  vec3 sa=mix(vec3(.90,.925,.955),vec3(.76,.835,.92),smoothstep(.3,1.,pack)*.75); sa*=.965+.07*grain;
+  vec3 wrap=vec3(.10,.17,.27), dif=clamp((nl+wrap)/(1.+wrap),0.,1.), shc=pow(vec3(sh),vec3(1.15,.92,.74));
+  float thin=sat(.3+lift)*pow(sat(dot(normalize(uSun.xz),-Ng.xz)*2.5),1.)*.30;
+  vec3 aoc=pow(vec3(ao),vec3(1.22,1.02,.84));
+  vec3 sn=sa*(uSunCol*dif*shc+amb*aoc*.92+uSunCol*vec3(.045,.060,.080)*(1.-sh)*ao+uSunCol*vec3(.30,.42,.55)*thin*mix(.3,1.,sh));
+  float rough=mix(12.,46.,smoothstep(.4,1.,pack)); sn+=uSunCol*sh*pow(sat(dot(N,Hh)),rough)*mix(.05,.16,smoothstep(.4,1.,pack));
+  // ice crystals: each cell holds a tiny mirror; a slow change of angle makes them twinkle
+  for(int k=0;k<3;k++){ float z=uPix*(k==0?4.:k==1?7.:12.); z=max(z,.008*float(k+1)*.5); vec2 c=p/z+float(k)*19.,i=floor(c); vec2 r=h2(i),r2=h2(i+91.); vec2 d=(fract(c)-.25-.5*r)*z/uPix;
+    vec3 m=normalize(vec3((r2.x-.5)*1.7,1.,(r2.y-.5)*1.7)+N*.6); vec3 hh=normalize(Hh+.16*vec3(sin(uTime*.45+r.x*6.3),0.,cos(uTime*.37+r.y*6.3)));
+    float gl=smoothstep(.9945,.9995,dot(m,hh))*exp(-dot(d,d)*2.2); sn+=uSunCol*mix(vec3(1.),.5+.8*vec3(r.x,r2.y,1.-r.x),.35)*gl*sh*uSpark*(k==2?9.:4.5)*(1.-.6*pack); }
+  col=mix(col,sn,cover);
+  o=vec4(min(col,vec3(30.)),1.);
+}`.replace('uniform vec2 uHalf;', 'uniform vec2 uHalf; uniform sampler2D uSoft2;');
+
+// Dead grass poking through. Drawn once as a shadow laid on the surface, once as the blade
+const STRAW_VS = HEAD + `
+uniform int uFlat; out vec4 vD; out vec3 vP;
+void main(){
+  gl_Position=vec4(2.,2.,2.,1.); vD=vec4(0); vP=vec3(0); int id=gl_InstanceID,c=id/13; vec2 cr=h2(vec2(float(c),3.)),r=h2(vec2(float(id),11.)),r2=h2(vec2(float(id),29.));
+  vec2 pos=(cr-.5)*FIELD*.98+(r-.5)*vec2(.20,.17)*(.5+cr.x); vec4 b=textureLod(uBase,fuv(pos),0.); if(b.g>.5) return;
+  vec4 s=textureLod(uSurf,fuv(pos),0.); float a=r2.x*6.283, h=(.34+.34*r2.y)*(.7+.6*cr.y); float crush=smoothstep(.3,.8,s.b)*sat(s.g*50.); if(crush>.6) return;
+  float gust=textureLod(uNoise,(pos-uWO*2.7)/12.,0.).r; vec2 lean=vec2(cos(a),sin(a))*(.18+.5*r.x)+uWDir*uWind*(.10+.8*smoothstep(.45,.65,gust))+.05*uWind*vec2(sin(uTime*9.+r.x*40.),cos(uTime*7.+r.y*40.));
+  float t=float(gl_VertexID>>1)/6., x=float(gl_VertexID&1)*2.-1.; float q=length(lean)+1e-4,an=1.35*q/sqrt(1.+q*q)*t; vec2 d=lean/q;
+  vec3 w=vec3(pos.x,b.r,pos.y)+h*t*vec3(d.x*sin(an),cos(an),d.y*sin(an)); vec2 S=vec2(-d.y,d.x); float W=max(.0028*(1.-t*.8),uPix*.75);
+  w.xz+=S*x*W; float su=textureLod(uSurf,fuv(w.xz),0.).r; vD=vec4(t,x,r.y,w.y-su); vP=w;
+  if(uFlat==1){ float over=max(w.y-s.r,0.); w.xz-=uSun.xz/uSun.y*over; w.y=textureLod(uSurf,fuv(w.xz),0.).r; }
+  gl_Position=uVP*vec4(w,1.);
+}`;
+const STRAW_FS = HEAD + `
+uniform int uFlat; in vec4 vD; in vec3 vP; out vec4 o;
+void main(){ float a=(1.-smoothstep(.35,1.,abs(vD.y)))*smoothstep(-.004,.006,vD.w)*(1.-vD.x*.35); if(a<.01) discard;
+  if(uFlat==1){ o=vec4(vec3(.46,.55,.70)*a*0.+vec3(.05,.07,.12),a*.42); return; }
+  vec3 alb=mix(vec3(.20,.145,.070),vec3(.36,.28,.155),vD.z); float frost=smoothstep(.45,.9,fract(vD.z*7.+vD.x*.6)); alb=mix(alb,vec3(.75,.80,.86),frost*.55);
+  o=vec4(alb*(uSunCol*.7*clouds(vP.xz)+vec3(.3,.42,.62)*.7),a); }`;
+
+// Flakes have no state: each one loops through its own fall
+const FLAKE_VS = HEAD + `
+uniform vec2 uHalf; uniform float uRes; out vec3 vF;
+void main(){
+  float id=float(gl_VertexID); vec2 r=h2(vec2(id,1.7)),r2=h2(vec2(id,9.3)); float sp=.16+.16*r2.x, k=uTime*sp+r2.y, y=1.-fract(k),n=floor(k); vec2 q=h2(vec2(id,n));
+  float t=fract(k)/sp; vec2 p=(q-.5)*2.6*uHalf*1.15+uWDir*uWind*(t-2.)*(.45+.35*r.x)+.09*vec2(sin(t*2.6+r.x*6.3),cos(t*2.1+r.y*6.3));
+  float z=1.+y*y*.9; gl_Position=vec4(p*z/uHalf*vec2(1.,-1.),0.,1.); float px=(.0038+.014*r.y*r.y*r.y)*(1.+y*y*3.8)*uRes*.5/uHalf.y; gl_PointSize=max(px*1.6,1.6);
+  vF=vec3(y,smoothstep(0.,.06,y)*smoothstep(1.,.86,y),r.x); }`;
+const FLAKE_FS = HEAD + `in vec3 vF; out vec4 o; void main(){ float d=length(gl_PointCoord-.5)*2.; float a=smoothstep(1.,mix(.35,.0,vF.x),d)*vF.y*mix(.95,.42,vF.x); o=vec4(uSunCol*.42+vec3(.42,.52,.68),a); }`;
+// Powder thrown up by the brushes: start position, velocity, birth time and size
+const PUFF_VS = HEAD + `
+layout(location=0) in vec4 aP; layout(location=1) in vec4 aV; uniform float uRes; uniform vec2 uHalf; out vec2 vF;
+void main(){ float t=uTime-aP.w,life=.55+aV.w*8.; gl_Position=vec4(2.,2.,2.,1.); gl_PointSize=1.; vF=vec2(0); if(t<0.||t>life) return; float k=t/life,e=(1.-exp(-3.5*t))/3.5;
+  vec3 w=aP.xyz+aV.xyz*e+vec3(uWDir.x,0.,uWDir.y)*uWind*.55*t*t/(t+.5); w.y=max(w.y-.9*t*t*.35,textureLod(uSurf,fuv(w.xz),0.).r);
+  gl_Position=uVP*vec4(w,1.); gl_PointSize=max(aV.w*(1.+3.*k)*uRes/uHalf.y,1.5); vF=vec2(pow(1.-k,1.5),aV.w); }`;
+const PUFF_FS = HEAD + `in vec2 vF; out vec4 o; void main(){ float d=length(gl_PointCoord-.5)*2.; o=vec4(uSunCol*.40+vec3(.40,.50,.64),(vF.y>.02?.20:.75)*vF.x*smoothstep(1.,0.,d)); }`;
+
+const POST = `#version 300 es
+precision highp float; in vec2 uv; out vec4 o; uniform sampler2D uA,uB,uNoise; uniform vec2 uPxl,uHalf,uWO,uWDir; uniform float uK,uWind,uDrift; uniform vec3 uSunCol;
+`;
+const DOWN_FS = POST + `void main(){ vec3 c=vec3(0); for(int i=0;i<4;i++){ vec3 s=min(texture(uA,uv+(vec2(i&1,i>>1)*2.-1.)*uPxl).rgb,vec3(14.)); if(uK>0.) s*=smoothstep(uK,uK*2.4,max(s.r,max(s.g,s.b))); c+=s; } o=vec4(c*.25,1); }`;
+const UP_FS = POST + `void main(){ vec3 c=vec3(0); for(int y=-1;y<2;y++)for(int x=-1;x<2;x++) c+=texture(uA,uv+vec2(x,y)*uPxl).rgb*float((2-abs(x))*(2-abs(y))); o=vec4(c/16.,1); }`;
+const FINAL_FS = POST + `
+void main(){ vec3 c=texture(uA,uv).rgb+texture(uB,uv).rgb*.05;
+  // spindrift: thin sheets of blown snow, stretched along the wind
+  vec2 p=vec2(uv.x*2.-1.,1.-uv.y*2.)*uHalf, w=vec2(dot(p-uWO*3.4,uWDir),dot(p,vec2(-uWDir.y,uWDir.x)));
+  w.y+=(texture(uNoise,(p-uWO*2.)/6.).r-.5)*.9; float s=texture(uNoise,w/vec2(9.,1.5)).r*.6+texture(uNoise,w/vec2(3.4,.42)+.3).g*.4, g=smoothstep(.44,.62,texture(uNoise,(p-uWO*2.6)/15.).g);
+  float d=smoothstep(.50,.72,s)*g*uDrift; c=mix(c,uSunCol*.42+vec3(.36,.46,.60),min(d,.6));
+  vec2 q=uv-.5; c*=1.-dot(q,q)*.34; c=min(max(c,0.),60.)*.56; c=(c*(2.51*c+.03))/(c*(2.43*c+.59)+.14); c=pow(clamp(c,0.,1.),vec3(1./2.2));
+  o=vec4(c+(fract(52.98*fract(dot(gl_FragCoord.xy,vec2(.0671,.00584))))-.5)/255.,1); }`;
+
+// ------------------------------------------------------------------ WebGL
+const $ = id => document.getElementById(id), canvas = $('gl');
+function fail(m) { $('err').textContent = m; $('err').style.display = 'grid'; throw new Error(m); }
+const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, powerPreference: 'high-performance' });
+if (!gl) fail('This demo needs WebGL2.');
+if (!gl.getExtension('EXT_color_buffer_float')) fail('This GPU cannot render to float textures.');
+gl.bindVertexArray(gl.createVertexArray());
+function program(vs, fs) {
+  const p = gl.createProgram();
+  for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) fail('Shader error:\n' + gl.getShaderInfoLog(s));
+    gl.attachShader(p, s);
+  }
+  gl.linkProgram(p); if (!gl.getProgramParameter(p, gl.LINK_STATUS)) fail('Link error:\n' + gl.getProgramInfoLog(p));
+  const u = {}; let unit = 0;
+  for (let i = 0; i < gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); i++) {
+    const a = gl.getActiveUniform(p, i), tex = a.type === gl.SAMPLER_2D || a.type === gl.SAMPLER_2D_SHADOW;
+    u[a.name.replace('[0]', '')] = { loc: gl.getUniformLocation(p, a.name), type: a.type, unit: tex ? unit++ : -1 };
+  }
+  return { p, u };
+}
+const SET = { [gl.FLOAT]: (l, v) => gl.uniform1f(l, v), [gl.INT]: (l, v) => gl.uniform1i(l, v), [gl.FLOAT_VEC2]: (l, v) => gl.uniform2fv(l, v), [gl.FLOAT_VEC3]: (l, v) => gl.uniform3fv(l, v),
+  [gl.FLOAT_VEC4]: (l, v) => gl.uniform4fv(l, v), [gl.INT_VEC2]: (l, v) => gl.uniform2iv(l, v), [gl.FLOAT_MAT4]: (l, v) => gl.uniformMatrix4fv(l, false, v) };
+function use(prog, vals) {
+  gl.useProgram(prog.p);
+  for (const k in prog.u) { const u = prog.u[k], v = vals[k]; if (v === undefined) continue;
+    if (u.unit >= 0) { gl.activeTexture(gl.TEXTURE0 + u.unit); gl.bindTexture(gl.TEXTURE_2D, v.tex); gl.uniform1i(u.loc, u.unit); } else SET[u.type](u.loc, v); }
+}
+function target(w, h, { wrap = gl.CLAMP_TO_EDGE, filter = gl.LINEAR, mip = false, fmt = gl.RGBA16F } = {}) {
+  const tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tex); gl.texStorage2D(gl.TEXTURE_2D, mip ? Math.floor(Math.log2(Math.max(w, h))) + 1 : 1, fmt, w, h);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, mip ? gl.LINEAR_MIPMAP_LINEAR : filter); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap);
+  const fbo = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fbo); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); return { tex, fbo, w, h };
+}
+function bind(t) { gl.bindFramebuffer(gl.FRAMEBUFFER, t ? t.fbo : null); gl.viewport(0, 0, t ? t.w : canvas.width, t ? t.h : canvas.height); }
+function pass(prog, dst, vals) { bind(dst); use(prog, vals); gl.drawArrays(gl.TRIANGLES, 0, 3); }
+if (!gl.getExtension('OES_texture_float_linear')) fail('This GPU cannot smooth 32-bit float textures.');
+gl.depthMask(false);
+
+const P = { sim: program(TRI_VS, SIM_FS), surf: program(TRI_VS, SURF_FS), soft: program(TRI_VS, SOFT_FS), fill: program(TRI_VS, FILL_FS), stamp: program(TRI_VS, STAMP_FS), scene: program(TRI_VS, SCENE_FS),
+  straw: program(STRAW_VS, STRAW_FS), flake: program(FLAKE_VS, FLAKE_FS), puff: program(PUFF_VS, PUFF_FS), down: program(TRI_VS, DOWN_FS), up: program(TRI_VS, UP_FS), final: program(TRI_VS, FINAL_FS) };
+const noise = target(512, 512, { wrap: gl.REPEAT, mip: true });
+pass(program(TRI_VS, NOISE_FS), noise, {}); gl.bindTexture(gl.TEXTURE_2D, noise.tex); gl.generateMipmap(gl.TEXTURE_2D);
+const base = target(...SIM, { fmt: gl.RGBA32F }), surf = target(...SIM, { fmt: gl.RGBA32F }), layer = () => target(...SIM, { fmt: gl.RG32F });
+const softT = target(512, 256), soft = target(512, 256), soft2T = target(256, 128), soft2 = target(256, 128);
+pass(program(TRI_VS, BASE_FS), base, { uNoise: noise }); let snowA = layer(), snowB = layer();
+const puffData = new Float32Array(PUFFS * 8).fill(-99), puffBuf = gl.createBuffer(); let puffAt = 0, puffDirty = true;
+
+// ------------------------------------------------------------- settings
+const S = {};
+for (const [key, label, min, max, val] of [['deep', 'Snow depth', .1, .55, .42], ['fall', 'Snowfall', 0, 1, .45], ['build', 'Build-up', 0, 1, .06], ['wind', 'Wind', 0, 2, .6], ['dir', 'Wind direction', 0, 360, 35], ['sun', 'Sun height', 8, 60, 30], ['sundir', 'Sun direction', 0, 360, 235],
+  ['spark', 'Sparkle', 0, 2, 1], ['tilt', 'Camera tilt', 0, 25, 16]]) {
+  S[key] = val; const row = document.createElement('label'), name = document.createElement('span'), inp = document.createElement('input'); row.className = 'row'; name.textContent = label;
+  Object.assign(inp, { type: 'range', min, max, step: .01 }); inp.value = val; inp.oninput = () => S[key] = +inp.value; row.append(name, inp); $('sliders').append(row);
+}
+// ----------------------------------------------------------------- maths
+const V = { sub: (a, b) => a.map((x, i) => x - b[i]), add: (a, b, k = 1) => a.map((x, i) => x + b[i] * k), dot: (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2],
+  cross: (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]], norm: a => { const l = Math.hypot(...a) || 1; return a.map(x => x / l); } };
+const mul = (a, b) => { const o = new Float32Array(16); for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) for (let k = 0; k < 4; k++) o[c * 4 + r] += a[k * 4 + r] * b[c * 4 + k]; return o; };
+const view = (e, f, r, u) => new Float32Array([r[0], u[0], -f[0], 0, r[1], u[1], -f[1], 0, r[2], u[2], -f[2], 0, -V.dot(r, e), -V.dot(u, e), V.dot(f, e), 1]);
+// ---------------------------------------------------------------- canvas
+const overlay = $('overlay'), octx = overlay.getContext('2d'); let scene, bloom = [], aspect = 1;
+function resize() {
+  const q = +$('quality').value, k = [.7, 1, Math.min(devicePixelRatio || 1, 2)][q], w = Math.max(16, Math.round(innerWidth * k)), h = Math.max(16, Math.round(innerHeight * k));
+  canvas.width = w; canvas.height = h; overlay.width = innerWidth; overlay.height = innerHeight; aspect = w / h;
+  for (const t of [scene, ...bloom]) if (t) { gl.deleteTexture(t.tex); gl.deleteFramebuffer(t.fbo); }
+  scene = target(w, h); bloom = []; for (let i = 1; i < 6; i++) bloom.push(target(Math.max(2, w >> i), Math.max(2, h >> i)));
+}
+const tiltOf = () => S.tilt * Math.PI / 180;
+// The pointer works on a plane at about snow level, so strokes land under the cursor
+const toWorld = (px, py) => [(px / innerWidth * 2 - 1) * HALF * aspect, (py / innerHeight * 2 - 1) * HALF / Math.cos(tiltOf())];
+const toScreen = p => [(p[0] / (HALF * aspect) + 1) / 2 * innerWidth, (p[1] * Math.cos(tiltOf()) / HALF + 1) / 2 * innerHeight];
+const windDir = () => [Math.cos(S.dir * Math.PI / 180), Math.sin(S.dir * Math.PI / 180)];
+
+// ----------------------------------------------------------------- paint
+const MODES = { add: 0, plow: 1, press: 2, melt: 3, walk: 4 }; let undo = [], time = 0, wo = [0, 0];
+function copy(from, to, r = [0, 0, from.w, from.h]) { const b = [r[0], r[1], r[0] + r[2], r[1] + r[3]]; gl.bindFramebuffer(gl.READ_FRAMEBUFFER, from.fbo); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, to.fbo); gl.blitFramebuffer(...b, ...b, gl.COLOR_BUFFER_BIT, gl.NEAREST); }
+function stamp(a, b, radius, mode, opt = {}) { // only touches the texels under the brush
+  const reach = mode === 2 ? .12 + radius * 1.6 : radius * (mode === 4 ? 2.1 : 1.7) + .02, px = (v, k, up) => Math.min(SIM[k], Math.max(0, (up ? Math.ceil : Math.floor)((v / FIELD[k] + .5) * SIM[k])));
+  const x0 = px(Math.min(a[0], b[0]) - reach, 0), x1 = px(Math.max(a[0], b[0]) + reach, 0, 1), y0 = px(Math.min(a[1], b[1]) - reach, 1), y1 = px(Math.max(a[1], b[1]) + reach, 1, 1); if (x1 <= x0 || y1 <= y0) return;
+  gl.disable(gl.BLEND); gl.enable(gl.SCISSOR_TEST); gl.scissor(x0, y0, x1 - x0, y1 - y0);
+  pass(P.stamp, snowB, { uSnow: snowA, uNoise: noise, uA: a, uB: b, uR: radius, uMode: mode, uAmt: 0, uKind: 0, uDist: 0, uSide: 1, uDeep: S.deep, uDir: [0, -1], ...opt }); gl.disable(gl.SCISSOR_TEST); copy(snowB, snowA, [x0, y0, x1 - x0, y1 - y0]);
+}
+function fill(deep) { gl.disable(gl.BLEND); pass(P.fill, snowA, { uBase: base, uNoise: noise, uWDir: windDir(), uDeep: deep }); }
+const SCALE = program(TRI_VS, HEAD + `uniform float uK; out vec2 o; void main(){ vec2 s=texelFetch(uSnow,ivec2(gl_FragCoord.xy),0).rg; o=vec2(s.r*uK,s.g); }`);
+let deepNow = S.deep; function rescale(from) { gl.disable(gl.BLEND); pass(SCALE, snowB, { uSnow: snowA, uK: S.deep / from }); [snowA, snowB] = [snowB, snowA]; }
+function remember() { const t = undo.length >= 10 ? undo.shift() : layer(); copy(snowA, t); t.deep = S.deep; undo.push(t); $('undo').disabled = false; }
+$('undo').onclick = () => { const t = undo.pop(); if (!t) return; copy(t, snowA); if (t.deep !== S.deep) rescale(t.deep); gl.deleteTexture(t.tex); gl.deleteFramebuffer(t.fbo); $('undo').disabled = !undo.length; };
+$('fresh').onclick = () => { remember(); fill(S.deep); }; $('bare').onclick = () => { remember(); fill(0); }; $('reset').onclick = () => { remember(); defaultScene(); };
+
+function puff(p, n, speed, size, spread) { const c = Math.random; for (let i = 0; i < n; i++) { const a = c() * 6.283, v = speed * (.3 + c()), r = spread * Math.sqrt(c()); puffData.set([p[0] + Math.cos(a) * r, S.deep * 1.1 + c() * .08, p[1] + Math.sin(a) * r, time, Math.cos(a) * v, v * (.5 + c()), Math.sin(a) * v, size * (.4 + c())], puffAt * 8); puffAt = (puffAt + 1) % PUFFS; } puffDirty = true; }
+// Tracks: feet land one stride apart, wheels and runners are continuous
+const STRIDE = [.36, .17, .24], GAUGE = [.085, .045, .035]; let walk = null;
+function foot(p, dir, kind, r, quiet) { const z = r / .35; walk.side = -walk.side; const o = GAUGE[kind] * z * walk.side, at = [p[0] - dir[1] * o, p[1] + dir[0] * o]; stamp(at, at, r, 2, { uKind: kind, uSide: walk.side, uDir: dir }); if (!quiet) puff(at, kind ? 3 : 9, .35, .012, .07 * z); }
+function track(to, kind, r, quiet) {
+  const w = walk, d = [to[0] - w.at[0], to[1] - w.at[1]], L = Math.hypot(...d); if (L < .012) return; const u = [d[0] / L, d[1] / L], k = Math.min(1, L * (kind < 3 ? 6 : 14)); w.dir = V.norm(w.dir ? w.dir.map((x, i) => x + (u[i] - x) * k) : u); if (!isFinite(w.dir[0])) w.dir = u;
+  if (kind < 3) { const st = STRIDE[kind] * r / .35; let left = L, from = w.at; while (w.next <= left) { from = V.add(from, u, w.next); left -= w.next; w.next = st; foot(from, w.dir, kind, r, quiet); } w.next -= left; }
+  else { stamp(w.at, to, r, 2, { uKind: kind, uDist: w.dist, uDir: u }); w.dist += L; if (!quiet) puff(to, 2, .4, .014, r); }
+  w.at = to;
+}
+// Wading: the body plows a trench while each boot punches a deeper hole and kicks out clods
+function wade(to, r, quiet) {
+  const w = walk, d = V.sub(to, w.at), L = Math.hypot(...d); if (L < .012) return; const n = Math.ceil(L / .06), z = r / .35, from = w.at;
+  for (let i = 1; i <= n; i++) { const a = w.at, b = V.add(from, d, i / n), l = L / n, u = [d[0] / L, d[1] / L], k = Math.min(1, l * 7); w.dir = V.norm(w.dir ? w.dir.map((x, j) => x + (u[j] - x) * k) : u);
+    stamp(a, b, r, 4, { uDir: w.dir }); w.at = b; w.next -= l;
+    if (w.next <= 0) { w.next = .46 * z; w.side = -w.side; const p = [-w.dir[1] * w.side, w.dir[0] * w.side], at = V.add(V.add(b, p, .42 * r), w.dir, -.10 * z); stamp(at, at, r * 1.3, 2, { uKind: 0, uSide: w.side, uDir: w.dir });
+      for (let c = 0; c < 5; c++) { const q = V.add(V.add(b, p, r * (1.05 + 1.0 * rnd() ** 1.6) * (c > 3 ? -1 : 1)), w.dir, (rnd() - .3) * .5 * z); stamp(q, q, (.012 + .045 * rnd() ** 3) * Math.sqrt(z), 5); }
+      if (!quiet) { puff(V.add(b, w.dir, r * .6), 16, .8, .015, r * .8); puff(b, 3, .4, .05, r); } } }
+}
+let rs = 5; const rnd = () => { rs = rs + 0x6D2B79F5 | 0; let t = Math.imul(rs ^ rs >>> 15, 1 | rs); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+const startWalk = p => { walk = { at: p, dir: null, next: 0, side: 1, dist: 0 }; };
+function defaultScene() {
+  fill(S.deep); const curve = (pts, n = 40) => { const o = []; for (let i = 0; i < pts.length - 1; i++) for (let k = 0; k < n; k++) { const t = k / n, g = j => pts[Math.max(0, Math.min(pts.length - 1, j))], [a, b, c, d] = [g(i - 1), g(i), g(i + 1), g(i + 2)]; o.push([0, 1].map(m => .5 * (2 * b[m] + (c[m] - a[m]) * t + (2 * a[m] - 5 * b[m] + 4 * c[m] - d[m]) * t * t + (3 * b[m] - a[m] - 3 * c[m] + d[m]) * t * t * t))); } return o; };
+  const run = (pts, kind, r) => { const c = curve(pts); startWalk(c[0]); for (const p of c) track(p, kind, r, true); };
+  run([[-7, 2.0], [-3.5, 1.75], [-1.5, 2.15], [2, 1.9], [7, 2.35]], 3, .3); { const c = curve([[1.4, 3.1], [.7, 1.2], [.0, .1], [-.9, -1.0], [-1.6, -3.4]]); startWalk(c[0]); for (const p of c) wade(p, .33, true); } run([[-6.4, .2], [-4, -.1], [-2.2, .1], [-.9, -.7], [-.3, -1.6], [.4, -3.4]], 1, .4);
+  const c = curve([[.95, -.75], [1.5, -.45], [2.15, -.6]], 20); for (let i = 1; i < c.length; i++) stamp(c[i - 1], c[i], .42, 1);
+  for (let i = 1; i < c.length; i++) stamp(c[i - 1], c[i], .40, 3, { uAmt: .02 });
+}
+
+// ----------------------------------------------------------- interaction
+let tool = 'walk', down = false, last = null, hover = null, poured = null;
+const HINTS = { walk: 'Drag to wade through. Your legs push the snow into banks.', add: 'Hold to pour powder. It piles up, then slides when it gets too steep.', plow: 'Drag to push snow aside into banks.', press: 'Drag to leave tracks. Packed snow holds its shape.', melt: 'Hold to melt down to the ground or ice.' };
+function setTool(t) { tool = t; $('hint').textContent = HINTS[t]; $('kindRow').style.display = t === 'press' ? '' : 'none'; document.querySelectorAll('[data-tool]').forEach(b => b.setAttribute('aria-pressed', b.dataset.tool === t)); ring(); }
+document.querySelectorAll('[data-tool]').forEach(b => b.onclick = () => { hover = null; setTool(b.dataset.tool); });
+function ring(at = hover) { octx.clearRect(0, 0, overlay.width, overlay.height); if (!at) return;
+  const [x, y] = toScreen(at), r = +$('size').value / HALF * innerHeight / 2; octx.beginPath(); octx.ellipse(x, y, r, r * Math.cos(tiltOf()), 0, 0, 7);
+  octx.lineWidth = 3; octx.strokeStyle = 'rgba(15,30,55,.55)'; octx.stroke(); octx.lineWidth = 1.5; octx.strokeStyle = '#fff'; octx.stroke(); }
+canvas.onpointerdown = e => { canvas.setPointerCapture(e.pointerId); down = true; hover = last = poured = toWorld(e.clientX, e.clientY); remember(); if (!$('additive').checked) fill(S.deep); const r = +$('size').value;
+  if (tool === 'plow') stamp(last, last, r, 1); if (tool === 'press' || tool === 'walk') startWalk(last); };
+canvas.onpointermove = e => { hover = toWorld(e.clientX, e.clientY); ring(); if (!down) return; const r = +$('size').value;
+  if (tool === 'walk') { wade(hover, r); last = hover; }
+  if (tool === 'press') track(hover, +$('kind').value, r);
+  if (tool === 'plow') { const d = V.sub(hover, last), L = Math.hypot(...d); if (L < .02) return; const n = Math.ceil(L / .06); for (let i = 0; i < n; i++) stamp(V.add(last, d, i / n), V.add(last, d, (i + 1) / n), r, 1); puff(hover, Math.min(24, 3 + L * 60), .55, .016, r); last = hover; } };
+canvas.onpointerup = canvas.onpointercancel = () => { if (down && tool === 'press' && walk && !walk.dir && +$('kind').value < 3) foot(walk.at, [0, -1], +$('kind').value, +$('size').value); down = false; };
+canvas.onpointerleave = () => { if (!down) { hover = null; ring(); } };
+$('size').oninput = () => ring([0, 0]); $('quality').onchange = resize; let rt; addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(resize, 120); });
+
+// ------------------------------------------------------------------ loop
+const STEP = 1 / 60;
+function step() {
+  if (S.deep !== deepNow) { rescale(deepNow); deepNow = S.deep; }
+  time += STEP; const d = windDir(), sp = (.15 + .85 * S.wind) * STEP; wo = V.add(wo, d, sp); gl.disable(gl.BLEND);
+  if (down && hover && (tool === 'add' || tool === 'melt')) { const r = +$('size').value; stamp(poured, hover, r, MODES[tool], { uAmt: tool === 'add' ? .0085 : .003 + S.deep * .022 }); if (tool === 'add') puff(hover, 3, .3, .02, r * .7); poured = hover; }
+  pass(P.sim, snowB, { uSnow: snowA, uBase: base, uSurf: surf, uNoise: noise, uWDir: d, uWind: S.wind, uFall: S.build, uDeep: S.deep }); [snowA, snowB] = [snowB, snowA];
+  surface();
+}
+function surface() { pass(P.surf, surf, { uSnow: snowA, uBase: base }); }
+function render() {
+  gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND); const t = tiltOf(), c = Math.cos(t), s = Math.sin(t), f = [0, -c, -s], HW = HALF * aspect, half = [HW, HALF / c];
+  const vp = mul(new Float32Array([1 / HW, 0, 0, 0, 0, 1 / HALF, 0, 0, 0, 0, -1 / 14, 0, 0, 0, 0, 1]), view([0, S.deep * 1.15, 0], f, [1, 0, 0], [0, s, -c]));
+  const el = S.sun * Math.PI / 180, az = S.sundir * Math.PI / 180, w = Math.min(1, (S.sun - 6) / 34), k = 2.1 + 1.0 * w, sun = [Math.cos(el) * Math.cos(az), Math.sin(el), Math.cos(el) * Math.sin(az)];
+  const g = { uDeep: S.deep, uVP: vp, uView: [0, c, s], uSun: sun, uSunCol: [1, .66 + .30 * w, .38 + .52 * w].map(x => x * k), uWO: wo, uWDir: windDir(), uTime: time, uWind: S.wind, uPix: 2 * HALF / canvas.height, uNoise: noise, uBase: base, uSnow: snowA, uSurf: surf, uSoft: soft, uSoft2: soft2,
+    uHalf: half, uTan: Math.tan(t), uSpark: S.spark, uSteps: Math.max(6, Math.ceil((S.deep * 1.3 + .92) * Math.tan(t) / [.032, .024, .018][+$('quality').value])), uRes: canvas.height };
+  pass(P.soft, softT, { uA: surf, uPxl: [1 / 1024, 1 / 512], uW: 1 }); pass(P.soft, soft, { uA: softT, uPxl: [1 / 512, 1 / 256], uW: 1 }); pass(P.soft, soft2T, { uA: soft, uPxl: [1 / 256, 1 / 128], uW: 1 }); pass(P.soft, soft2, { uA: soft2T, uPxl: [1 / 256, 1 / 128], uW: 2 });
+  pass(P.scene, scene, g); gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  use(P.straw, { ...g, uFlat: 1 }); gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 14, STRAWS); use(P.straw, { ...g, uFlat: 0 }); gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 14, STRAWS);
+  gl.bindBuffer(gl.ARRAY_BUFFER, puffBuf); if (puffDirty) { gl.bufferData(gl.ARRAY_BUFFER, puffData, gl.DYNAMIC_DRAW); puffDirty = false; }
+  for (const i of [0, 1]) { gl.enableVertexAttribArray(i); gl.vertexAttribPointer(i, 4, gl.FLOAT, false, 32, i * 16); } use(P.puff, g); gl.drawArrays(gl.POINTS, 0, PUFFS); gl.disableVertexAttribArray(0); gl.disableVertexAttribArray(1);
+  use(P.flake, g); gl.drawArrays(gl.POINTS, 0, Math.round(S.fall * 2600)); gl.disable(gl.BLEND);
+  let src = scene; bloom.forEach((b, i) => { pass(P.down, b, { uA: src, uPxl: [.5 / b.w, .5 / b.h], uK: i ? 0 : 2.6 }); src = b; });
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE); for (let i = bloom.length - 1; i > 0; i--) pass(P.up, bloom[i - 1], { uA: bloom[i], uPxl: [1 / bloom[i].w, 1 / bloom[i].h] }); gl.disable(gl.BLEND);
+  pass(P.final, null, { ...g, uA: scene, uB: bloom[0], uDrift: Math.min(1, S.wind * S.wind * .55) });
+}
+let prev = 0, acc = 0, fc = 0, ft = 0;
+function frame(now) {
+  requestAnimationFrame(frame); acc += Math.min(.05, (now - prev) / 1000 || 0); prev = now; while (acc >= STEP) { step(); acc -= STEP; }
+  render(); fc++; if (now - ft > 500) { $('fps').textContent = `${Math.round(fc * 1000 / (now - ft))} fps at ${canvas.width}×${canvas.height}`; fc = 0; ft = now; }
+}
+resize(); setTool('walk'); defaultScene(); surface(); for (let i = 0; i < 60; i++) step(); /*TEST*/ requestAnimationFrame(frame);
+</script>
+</body>
+</html>

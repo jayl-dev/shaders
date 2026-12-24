@@ -1,0 +1,486 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Meadow Grass Shader</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #1b2016; font: 13px/1.4 system-ui, sans-serif; color: #f1f2e8; }
+  #gl { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; }
+  #gl.drag { cursor: grabbing; }
+  #panel { position: fixed; top: 12px; right: 12px; width: 236px; max-height: calc(100% - 24px); overflow: auto; background: rgba(24,28,18,.84); border-radius: 8px; padding: 12px; }
+  #panel summary { cursor: pointer; font-weight: 600; }
+  #panel p { margin: 8px 0; color: #c3c8b2; }
+  .row { display: grid; grid-template-columns: 82px 1fr; align-items: center; gap: 8px; margin: 5px 0; }
+  .row input { width: 100%; accent-color: #d9d27a; }
+  .check { display: flex; gap: 6px; align-items: center; margin: 8px 0; cursor: pointer; }
+  .check input { accent-color: #d9d27a; }
+  select { font: inherit; color: inherit; background: #363c29; border: 1px solid #525a40; border-radius: 5px; padding: 5px; }
+  :focus-visible { outline: 2px solid #d9d27a; outline-offset: 1px; }
+  #fps { margin-top: 8px; color: #c3c8b2; font-variant-numeric: tabular-nums; }
+  #err { position: fixed; inset: 0; display: none; place-content: center; padding: 24px; white-space: pre-wrap; background: #1b2016; }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<details id="panel" open>
+  <summary>Meadow controls</summary>
+  <p>Move the pointer to part the grass. Click for a burst of wind. Drag to look, WASD or arrows to walk, scroll to change eye height.</p>
+  <div id="sliders"></div>
+  <label class="row"><span>Quality</span><select id="quality"><option value="0">Low</option><option value="1" selected>Medium</option><option value="2">High (retina)</option></select></label>
+  <label class="check"><input type="checkbox" id="walk"> Walk automatically</label>
+  <div id="fps"></div>
+</details>
+<div id="err"></div>
+<script>
+'use strict';
+/* HOW IT WORKS
+   Blades     - no meshes. The vertex shader builds each blade as a Bezier curve from its
+                tile and index, so position, shape and colour are all procedural.
+   Density    - every tile holds the same ranked list of blades. Distance lowers the rank
+                cut-off, blades shrink away one by one, and the rest widen to fill in.
+   Wind       - three octaves of noise travel downwind: broad gusts, turbulence, flutter.
+   Push map   - a wrapping texture of damped springs that follows the camera.
+   Light      - shadow map, light through blades, rounded normals, gloss, root occlusion.
+   Post       - 4x MSAA in HDR, bloom, sun shafts, filmic tone mapping.              */
+
+const TILE = 4, PER_TILE = 6000, FLOWERS = 44, RANGE = 112, PUSH = 40, SHADOW = 13;
+
+const HEAD = `#version 300 es
+precision highp float; precision highp int; precision highp sampler2D; precision highp sampler2DShadow;
+uniform mat4 uVP,uSVP; uniform vec3 uCam,uSun,uSunCol; uniform vec2 uWO,uWDir; uniform float uTime,uWind,uGust,uHeight,uDensity,uTrans,uPix;
+uniform sampler2D uNoise,uClump,uPush; uniform sampler2DShadow uShadow;
+float sat(float x){ return clamp(x,0.,1.); }
+uvec3 pcg(uvec3 v){ v=v*1664525u+1013904223u; v.x+=v.y*v.z; v.y+=v.z*v.x; v.z+=v.x*v.y; v^=v>>16u; v.x+=v.y*v.z; v.y+=v.z*v.x; v.z+=v.x*v.y; return v; }
+vec3 rnd(ivec2 t,int i,int s){ return vec3(pcg(uvec3(uint(t.x+40000),uint(t.y+40000),uint(i*4+s)))>>8u)/16777216.; }
+float terrain(vec2 p){ return 1.7*sin(p.x*.031+1.)*cos(p.y*.027)+.7*sin(p.x*.071+p.y*.053)+.2*sin(p.x*.19-p.y*.13+2.); }
+vec3 terrainN(vec2 p){ float e=.3; return normalize(vec3(terrain(p-vec2(e,0))-terrain(p+vec2(e,0)),2.*e,terrain(p-vec2(0,e))-terrain(p+vec2(0,e)))); }
+// xy: push on the blade, z: gust strength
+vec3 wind(vec2 p){
+  float g=textureLod(uNoise,(p-uWO*5.5)/62.,0.).r, m=textureLod(uNoise,(p-uWO*3.6)/19.+.37,0.).g, s=textureLod(uNoise,(p-uWO*2.6)/5.3+.71,0.).r;
+  float gust=smoothstep(.42,.68,g), f=uWind*(.16+uGust*1.05*gust*(.65+.7*m)+.55*(s-.5)*(.35+gust));
+  float a=(m-.5)*1.7; vec2 d=mat2(cos(a),sin(a),-sin(a),cos(a))*uWDir;
+  return vec3(d*f,gust*min(uWind*uGust,1.5)); }
+float clouds(vec2 p){ return mix(.38,1.,smoothstep(.40,.56,textureLod(uNoise,(p-uWO*4.)/170.+.13,0.).g)); }
+// ---- sky, shared with fog so distance melts into the horizon
+vec3 skyBase(vec3 d){
+  float day=smoothstep(.05,.60,uSun.y), y=max(d.y,0.), m=max(dot(d,uSun),0.);
+  vec3 hor=mix(vec3(.90,.56,.27),vec3(.50,.66,.84),day), zen=mix(vec3(.075,.205,.43),vec3(.07,.20,.52),day);
+  vec3 c=mix(hor,zen,pow(y,.48)); c=mix(c,mix(vec3(.50,.50,.60),hor,day),(1.-day)*.55*sat(.5-.7*dot(normalize(d.xz+1e-4),normalize(uSun.xz))));
+  return c+uSunCol*(pow(m,6.)*.05+pow(m,40.)*.12+pow(m,400.)*.25); }
+vec3 fog(vec3 c,vec3 wp){ vec3 v=wp-uCam; float d=length(v); v/=d; float k=1.-exp(-pow(d*.0042,1.45));
+  return mix(c,skyBase(normalize(vec3(v.x,.03,v.z))),k); }
+float shadow(vec3 wp,float bias){
+  vec3 s=(uSVP*vec4(wp,1.)).xyz*.5+.5; vec2 e=abs(s.xy*2.-1.); float edge=smoothstep(.98,.8,max(e.x,e.y)); if(edge<=0.) return .72;
+  s.z-=bias; float r=textureLod(uShadow,s,0.); vec2 o=vec2(1.5,.6)/2048.;
+  r+=textureLod(uShadow,vec3(s.xy+o,s.z),0.)+textureLod(uShadow,vec3(s.xy-o,s.z),0.)+textureLod(uShadow,vec3(s.xy+vec2(-o.y,o.x),s.z),0.)+textureLod(uShadow,vec3(s.xy-vec2(-o.y,o.x),s.z),0.);
+  return mix(.72,r*.2,edge); }
+vec3 ambient(vec3 n){ float day=smoothstep(.02,.55,uSun.y); return mix(vec3(.10,.11,.05),mix(vec3(.42,.42,.52),vec3(.42,.56,.78),day),n.y*.5+.5); }
+`;
+const VHEAD = HEAD.replace(/float shadow\([\s\S]*?edge\); }\n/, '');   // gl_FragCoord is fragment-only
+
+// Shared stem model for blades and flower stalks
+const STEM = `
+uniform ivec2 uTile;
+float densityAt(float d){ return min(1.,pow(8./max(d,.1),1.5))*uDensity; }
+struct Stem { vec3 p1,p2,w; };
+Stem stem(vec2 pos,float h,vec2 lean,float r){
+  vec3 w=wind(pos); vec2 push=textureLod(uPush,pos/${PUSH}.,0.).rg;
+  float ph=r*6.283+uTime*(4.5+3.*r), amp=length(w.xy);
+  vec2 l=lean+w.xy*(.75+.5*r)*(.5+h*.8)+vec2(sin(ph),cos(ph*.83))*(.012+.075*amp)+push;
+  float q=length(l)+1e-4,a=1.42*q/sqrt(1.+q*q); vec2 d=l/q;
+  return Stem(vec3(d.x*sin(a*.22),cos(a*.22),d.y*sin(a*.22))*h*.52, vec3(d.x*sin(a),cos(a),d.y*sin(a))*h, w); }
+vec3 bez(Stem s,float t){ return 2.*t*(1.-t)*s.p1+t*t*s.p2; }
+vec3 bezT(Stem s,float t){ return normalize((1.-2.*t)*s.p1+t*s.p2+vec3(0,1e-4,0)); }
+`;
+
+const BLADE_VS = VHEAD + STEM + `
+uniform int uSeg; out vec3 vP,vN,vS; out vec4 vC; out vec4 vD;
+void main(){
+  int id=gl_InstanceID; vec3 r=rnd(uTile,id,0), q=rnd(uTile,id,1);
+  vec2 pos=(vec2(uTile)+r.xy)*${TILE}.; float gy=terrain(pos), dist=distance(vec3(pos.x,gy,pos.y),uCam);
+  float f=densityAt(dist), rank=(float(id)+.5)/${PER_TILE}., grow=sat((f-rank)/(f*.3))*smoothstep(${RANGE}.,${RANGE - 24}.,dist);
+  if(grow<=0.){ gl_Position=vec4(2.,2.,2.,1.); return; }
+  vec4 cl=textureLod(uClump,pos/32.,0.); vec4 pn=textureLod(uNoise,pos/47.,0.);
+  bool stalk=q.x<.022;
+  float h=uHeight*(.34+.26*r.z+.26*cl.b)*(.62+.85*pn.g); if(stalk) h=uHeight*(.72+.25*r.z)*(.75+.5*pn.g);
+  h*=mix(.35,1.,grow);
+  float ang=6.283*mix(q.y,cl.a,.45); vec2 face=vec2(cos(ang),sin(ang));
+  vec2 lean=face*(stalk?.12:.18+.55*q.z)+(cl.rg-.5)*-.55;          // clumps fan outward
+  Stem s=stem(pos,h,lean,r.z);
+  int row=gl_VertexID>>1; float t=min(float(row)/float(uSeg),1.), side=row==uSeg?0.:float(gl_VertexID&1)*2.-1.;
+  vec3 wp=vec3(pos.x,gy,pos.y)+bez(s,t), T=bezT(s,t);
+  float tw=ang+(q.x*30.-floor(q.x*30.)-.5)*1.6*t; vec3 S=vec3(-sin(tw),0,cos(tw)); S=normalize(S-T*dot(S,T)); vec3 N=cross(S,T);
+  float w=.0052+.0045*q.y; w*=stalk?(t<.68?.32:.28+.62*sin(3.14*(t-.68)/.32)):(.55+.9*t)*(1.-t*t*t);
+  w*=pow(1./max(f,.001),.42)*(.4+.6*grow);
+  vec3 V=normalize(uCam-wp); float edge=1.-abs(dot(N,V)); vec3 vs=normalize(cross(V,T)); vs*=dot(vs,S)<0.?-1.:1.;
+  vec3 wd=normalize(mix(S,vs,.6*edge*edge));                          // keep edge-on blades visible
+  wp+=wd*side*max(w,uPix*dist*.42*(1.-t*.6));                        // never thinner than a pixel
+  vP=wp; vN=N; vS=S; vC=vec4(cl.b,r.z,pn.r,stalk?1.:0.); vD=vec4(t,side,s.w.z,dist);
+  gl_Position=uVP*vec4(wp,1.);
+}`;
+
+const BLADE_FS = HEAD + `
+in vec3 vP,vN,vS; in vec4 vC,vD; out vec4 o;
+void main(){
+  float t=sat(vD.x),x=clamp(vD.y,-1.,1.),dist=vD.w; vec3 V=normalize(uCam-vP);
+  vec3 N=normalize(normalize(vN)+normalize(vS)*x*.65); if(dot(N,V)<0.) N=normalize(-normalize(vN)+normalize(vS)*x*.65);
+  vec3 G=terrainN(vP.xz); float far=sat(dist/75.); N=normalize(mix(N,G,.18+.6*far));
+  // colour: root to tip, by clump, by patch, a few dry blades
+  vec3 fresh=mix(vec3(.022,.056,.012),vec3(.080,.150,.028),smoothstep(0.,1.,t));
+  fresh=mix(fresh,fresh*vec3(1.32,1.08,.8),vC.x*.8); fresh=mix(fresh,fresh*vec3(.72,.92,1.25),smoothstep(.45,.65,vC.z)*.7);
+  vec3 dry=mix(vec3(.10,.085,.03),vec3(.255,.205,.105),t); float age=vC.w>.5?.88:smoothstep(.80,1.,vC.y)*.75+smoothstep(.75,1.,t)*.22*vC.x;
+  vec3 alb=mix(fresh,dry,age);
+  float near=1.-sat(dist/9.); alb*=1.-near*(.28*exp(-x*x*22.)-.10*sin(x*21.));   // midrib and veins
+  float ao=mix(.10,1.,pow(t,1.15)); ao=mix(ao,.35+.65*t,far);
+  float sh=shadow(vP,.0016)*clouds(vP.xz);
+  float nl=dot(N,uSun), dif=sat((nl+.25)/1.25);
+  // light passing through the blade, strongest when looking toward the sun
+  float back=pow(sat(dot(-V,normalize(uSun+N*.25))),3.5), thru=(sat(-nl)*.35+back*1.25)*uTrans;
+  vec3 tcol=alb*vec3(1.35,1.55,.50)*(vC.w>.5?vec3(1.1,.9,1.4):vec3(1));
+  vec3 H=normalize(uSun+V); float fr=.04+.96*pow(1.-sat(dot(H,V)),5.);
+  float gloss=mix(46.,16.,far); float sp=pow(sat(dot(N,H)),gloss)*(gloss+8.)*.04*fr*(1.+1.6*vD.z);
+  vec3 c=alb*(uSunCol*sh*dif*mix(.45,1.,ao)+ambient(N)*ao);
+  c+=tcol*uSunCol*sh*thru*mix(.25,1.,t);
+  c+=uSunCol*sh*sp*ao+skyBase(reflect(-V,N))*.035*ao*(.4+pow(1.-sat(dot(N,V)),4.));
+  c*=1.+vD.z*.24*t;                                                  // pale undersides flash in gusts
+  o=vec4(fog(c,vP),1.);
+}`;
+
+const FLOWER_VS = VHEAD + STEM + `
+uniform int uFar; uniform float uFlowers; out vec3 vP,vN; out vec4 vC; out vec4 vD;   // vD: s, across, part, dist
+void main(){
+  gl_Position=vec4(2.,2.,2.,1.); vP=vN=vec3(0); vC=vD=vec4(0);
+  int id=gl_InstanceID; vec3 r=rnd(uTile,id+9000,0), q=rnd(uTile,id+9000,1);
+  vec2 pos=(vec2(uTile)+r.xy)*${TILE}.;
+  float pa=textureLod(uNoise,pos/27.+.2,0.).r, pb=textureLod(uNoise,pos/33.+.6,0.).g;
+  if(q.x>uFlowers*(.10+1.1*smoothstep(.46,.66,pa))) return;
+  int k=pb>.55?0:pb>.47?1:pb>.40?2:3; if(q.y>.78) k=int(q.z*4.);     // drifts of one kind, with strays
+  float gy=terrain(pos), dist=distance(vec3(pos.x,gy,pos.y),uCam); float fade=smoothstep(95.,75.,dist); if(fade<=0.) return;
+  float h=uHeight*(k==3?.62:k==1?.74:.86)*(.8+.4*r.z); float a0=6.283*q.z;
+  Stem s=stem(pos,h,vec2(cos(a0),sin(a0))*(.08+.16*q.y),r.z);
+  vec3 base=vec3(pos.x,gy,pos.y), tip=base+bez(s,1.), T=bezT(s,1.);
+  vec3 A=normalize(T+vec3(0,.35,0)+uSun*(k==0?.25:.6)+(vec3(q.x,0,q.y)-.5)*.5);
+  vec3 X=normalize(cross(A,vec3(.31,.2,.93))), Y=cross(A,X); vec3 wp; float size=(.95+.5*q.y)*1.4*fade;
+  vec3 col=k==0?vec3(.72,.040,.012):k==1?vec3(.80,.79,.72):k==2?vec3(.13,.13,.66):vec3(.86,.56,.025);
+  float L=(k==0?.044:k==1?.033:k==2?.028:.021)*size;
+  int v=gl_VertexID;
+  if(uFar==1){ vec2 c=vec2[6](vec2(-1,-1),vec2(1,-1),vec2(1,1),vec2(-1,-1),vec2(1,1),vec2(-1,1))[v];
+    vec3 F=normalize(uCam-tip); vec3 D=normalize(mix(A,F,.55)); X=normalize(cross(D,vec3(0,1,.01))); Y=cross(D,X);
+    float R=max(L*1.05,uPix*dist*.8); wp=tip+(X*c.x+Y*c.y)*R; vN=D; vC=vec4(col,float(k)); vD=vec4(c,3.,dist);
+  } else if(v<30){                                                  // stalk
+    int seg=v/6; int c=int[6](0,1,2,1,3,2)[v%6]; float t=float(seg+(c>>1))/5., x=float(c&1)*2.-1.;
+    vec3 TT=bezT(s,t), p=base+bez(s,t), S=normalize(cross(normalize(uCam-p),TT));
+    wp=p+S*x*max(.0024,uPix*dist*.4); vN=normalize(cross(S,TT)+S*x*.5); vC=vec4(.07,.13,.03,float(k)); vD=vec4(t,x,0.,dist);
+  } else if(v<102){                                                 // domed centre
+    int i=(v-30)/9,c=(v-30)%9; float R=(k==0?.0105:k==1?.0115:k==2?.0075:.006)*size;
+    int ring=int[9](0,1,1,1,2,1,1,2,2)[c], st=int[9](0,0,1,0,0,1,1,0,1)[c]; float a=6.2831*float(i+st)/8., rr=float(ring)*.5;
+    vec3 n=normalize(A*(1.1-rr)+(X*cos(a)+Y*sin(a))*rr); wp=tip+(X*cos(a)+Y*sin(a))*rr*R*1.1+A*(1.-rr*rr)*R*.75;
+    vN=n; vC=vec4(k==0?vec3(.022,.018,.02):k==1?vec3(.80,.46,.02):k==2?vec3(.10,.03,.24):vec3(.62,.36,.02),float(k)); vD=vec4(rr,0.,1.,dist);
+  } else {                                                          // petals
+    int n=k==0?6:k==1?14:k==2?11:5, i=(v-102)/24, c=(v-102)%24; if(i>=n) return;
+    int cell=c/6, cc=int[6](0,1,2,1,3,2)[c%6]; float x=float((cell&1)+(cc&1))-1., u=float((cell>>1)+(cc>>1))*.5;
+    float j=fract(sin(float(i)*12.9+q.z*78.)*437.5), a=6.2831*(float(i)+.35*(j-.5))/float(n);
+    float W=(k==0?.030:k==1?.0062:k==2?.0088:.0125)*size*(k==2?.45+.9*u:1.), lift=(k==0?.62:k==1?.10:k==2?.55:.55)+.25*(j-.5);
+    float curl=k==0?.12:k==1?-.22:k==2?.0:.2; if(k==0&&(i&1)==1) lift+=.22;
+    vec3 R=X*cos(a)+Y*sin(a), S=Y*cos(a)-X*sin(a);
+    float flap=sin(uTime*(9.+4.*j)+j*20.)*.07*min(length(s.w.xy),1.2);
+    vec3 dir=normalize(R+A*(lift+curl*u+flap)); wp=tip+dir*u*L*(.92+.16*j)+S*x*W+A*x*x*L*(k==0?.20:.06);
+    vN=normalize(cross(dir,S)-S*x*.35); if(dot(vN,A)<0.) vN=-vN; vC=vec4(col*(.86+.28*j),float(k)); vD=vec4(u,x,2.,dist);
+  }
+  vP=wp; gl_Position=uVP*vec4(wp,1.);
+}`;
+
+const FLOWER_FS = HEAD + `
+in vec3 vP,vN; in vec4 vC,vD; out vec4 o;
+void main(){
+  float a=1.; vec3 alb=vC.rgb; int k=int(vC.w+.5); vec3 V=normalize(uCam-vP), N=normalize(vN); if(dot(N,V)<0.) N=-N; float thin=0.;
+  if(vD.z>2.5){ float r=length(vD.xy); a=1.-smoothstep(.8,1.,r); vec3 ce=k==0?vec3(.03):k==1?vec3(.8,.46,.02):alb*.7; alb=mix(ce,alb,smoothstep(.2,.36,r)); thin=.8; }
+  else if(vD.z>1.5){ float u=sat(vD.x),x=min(abs(vD.y),1.); thin=1.;
+    float notch=k==2?.13*abs(sin(vD.y*7.)):k==1?.05*cos(vD.y*9.):.03*sin(vD.y*13.);
+    float edge=min(1.-notch-pow(x,2.6)*.42-u, (k==0?.75:.42)+u*1.1-x), w=max(fwidth(edge),.001); a=sat(edge/w+.5);
+    alb*=.82+.18*sin(vD.y*(k==0?34.:16.)+u*3.)*.5+.18*u; if(k==0) alb=mix(vec3(.03,.008,.012),alb,smoothstep(.16,.34,u)); if(k==3) alb*=mix(vec3(.9,.62,.5),vec3(1),u); }
+  else if(vD.z>.5) alb*=.7+.6*fract(sin(dot(floor(vP.xz*900.),vec2(12.9,78.2)))*437.);
+  if(a<.02) discard;
+  float sh=shadow(vP,.0014)*clouds(vP.xz), nl=dot(N,uSun);
+  float ao=vD.z<.5?mix(.12,1.,sat(vD.x)):1.;
+  vec3 c=alb*(uSunCol*sh*sat((nl+.3)/1.3)*.85+ambient(N)*ao);
+  c+=alb*sqrt(max(alb,0.))*uSunCol*sh*thin*uTrans*(sat(-nl)*.55+pow(sat(dot(-V,uSun)),3.)*.75);
+  o=vec4(fog(c,vP),a);
+}`;
+const DEPTH_FS = `#version 300 es
+precision mediump float; void main(){}`;
+
+const GROUND_VS = VHEAD + `
+out vec3 vP; const int N=150;
+void main(){ int q=gl_VertexID/6,c=int[6](0,1,2,1,3,2)[gl_VertexID%6]; vec2 g=vec2(q%N+(c&1),q/N+(c>>1))/float(N)*2.-1.;
+  vec2 p=uCam.xz+sign(g)*pow(abs(g),vec2(2.1))*420.; vP=vec3(p.x,terrain(p),p.y); gl_Position=uVP*vec4(vP,1.); }`;
+const GROUND_FS = HEAD + `
+in vec3 vP; out vec4 o;
+void main(){
+  float d=distance(vP,uCam); vec3 N=terrainN(vP.xz); vec4 a=texture(uNoise,vP.xz/47.),b=texture(uNoise,vP.xz/2.3),e=texture(uNoise,vP.xz/.41);
+  vec3 soil=mix(vec3(.030,.022,.012),vec3(.052,.050,.020),b.r)*(.4+1.1*e.g);
+  vec3 g=vec3(.055,.100,.021); g=mix(g,g*vec3(.72,.92,1.25),smoothstep(.45,.65,a.r)*.7)*(.72+.55*b.g); g=mix(g,vec3(.17,.15,.06),.13);
+  float far=smoothstep(14.,70.,d), w=wind(vP.xz).z; vec3 alb=mix(soil,g*(1.+w*.22),far);
+  vec3 V=normalize(uCam-vP); float sh=shadow(vP,.002)*clouds(vP.xz);
+  vec3 c=alb*(uSunCol*sh*sat(dot(N,uSun)*.8+.2)*mix(.5,.9,far)+ambient(N)*mix(.25,.75,far));
+  c+=alb*vec3(1.35,1.55,.50)*uSunCol*sh*far*uTrans*pow(sat(dot(-V,uSun)),3.5)*.8;
+  o=vec4(fog(c,vP),1.);
+}`;
+
+const TRI_VS = `#version 300 es
+out vec2 uv; void main(){ vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); uv=p; gl_Position=vec4(p*2.-1.,1.,1.); }`;
+const SKY_FS = HEAD + `
+in vec2 uv; uniform vec3 uF,uR,uU; out vec4 o;
+float nz(vec2 p){ return textureLod(uNoise,p,0.).r; }
+void main(){
+  vec2 s=uv*2.-1.; vec3 d=normalize(uF+uR*s.x+uU*s.y); vec3 c=skyBase(d); float m=max(dot(d,uSun),0.), day=smoothstep(.02,.55,uSun.y);
+  if(d.y>0.){ vec2 q=d.xz/(d.y+.16)*.105+uWO*.0035; vec2 w=vec2(nz(q*.7),nz(q*.7+.5))*.16;
+    float n=nz(q+w)*.60+textureLod(uNoise,q*2.7+w,0.).g*.27+nz(q*7.1)*.15, cv=smoothstep(.52,.72,n);
+    float th=smoothstep(.55,.82,n+.07*(nz(q+w+uSun.xz*.03)-nz(q+w))*8.);
+    vec3 lit=mix(vec3(1.10,.70,.42),vec3(1.12,1.10,1.06),day), dk=mix(vec3(.36,.36,.44),vec3(.60,.68,.79),day);
+    vec3 cc=mix(lit,dk,th*.8)+uSunCol*pow(m,10.)*.12*(1.-th); c=mix(c,cc,cv*smoothstep(.0,.16,d.y)*.88); }
+  c+=uSunCol*smoothstep(.99982,.99990,m)*16.;
+  float az=atan(d.z,d.x)/6.28318; vec3 hz=skyBase(normalize(vec3(d.x,.03,d.z)));
+  for(int i=0;i<3;i++){ float f=float(i); float hgt=(.074-.022*f)*(.35+1.3*nz(vec2(az*(2.+f)+.17*f,.21+.3*f)))+.012*(nz(vec2(az*24.,.4+f*.2))-.5);
+    if(i==2) hgt+=.012*nz(vec2(az*61.,.9))+.006*nz(vec2(az*233.,.3));
+    vec3 col=mix(vec3(.040,.066,.060),hz,.74-.19*f)+uSunCol*pow(m,8.)*.02; c=mix(c,col,smoothstep(.0012,-.0012,d.y-hgt)); }
+  o=vec4(c,1.);
+}`;
+// drifting pollen and seeds
+const MOTE_VS = VHEAD + `
+out float vA; uniform float uRes;
+void main(){ vec3 r=rnd(ivec2(7,3),gl_VertexID,0),q=rnd(ivec2(5,1),gl_VertexID,1); vec3 B=vec3(16.,3.2,16.);
+  vec3 p=r*B+vec3(uWO.x*(1.2+q.x),sin(uTime*.4*q.y+q.z*6.)*.4,uWO.y*(1.2+q.x))+vec3(sin(uTime*.7+q.z*9.),sin(uTime*.9+q.x*9.),cos(uTime*.6+q.y*9.))*.18;
+  vec3 c=vec3(uCam.x,terrain(uCam.xz)+1.75,uCam.z); p=mod(p-c+B*.5,B)-B*.5+c; vec3 v=p-uCam; float d=length(v);
+  gl_Position=uVP*vec4(p,1.); gl_PointSize=clamp(uRes*.0055*(.5+q.y)/d,1.2,uRes*.012);
+  vA=(.10+.9*pow(sat(dot(v/d,uSun)),6.))*smoothstep(8.,5.,d)*smoothstep(.25,.8,d)*(.5+.5*sin(uTime*1.7+q.z*40.)); }`;
+const MOTE_FS = HEAD + `in float vA; out vec4 o; void main(){ float r=length(gl_PointCoord*2.-1.); o=vec4(uSunCol*.22*vA*smoothstep(1.,.1,r),0.); }`;
+
+const NOISE_FS = `#version 300 es
+precision highp float; in vec2 uv; out vec4 o;
+float h(vec2 p,float P){ p=mod(p,P)+P*1.7; vec3 q=fract(p.xyx*.1031); q+=dot(q,q.yzx+33.33); return fract((q.x+q.y)*q.z); }
+float n(vec2 p,float P){ vec2 i=floor(p),f=fract(p); f=f*f*f*(f*(f*6.-15.)+10.); return mix(mix(h(i,P),h(i+vec2(1,0),P),f.x),mix(h(i+vec2(0,1),P),h(i+vec2(1,1),P),f.x),f.y); }
+float fb(vec2 u,float P){ float a=.52,s=0.; for(int i=0;i<5;i++){ s+=a*n(u*P,P); P*=2.; a*=.5; } return s; }
+void main(){ o=vec4(fb(uv,4.),fb(uv+.5,5.),0,1); }`;
+const CLUMP_FS = `#version 300 es
+precision highp float; in vec2 uv; out vec4 o; const float P=44.;
+vec2 h(vec2 p){ p=mod(p,P); vec3 q=fract(p.xyx*vec3(.1031,.1030,.0973)); q+=dot(q,q.yzx+33.33); return fract((q.xx+q.yz)*q.zy); }
+void main(){ vec2 g=uv*P,i=floor(g); float b=9.; vec2 d=vec2(0),id=i; for(int y=-1;y<2;y++)for(int x=-1;x<2;x++){ vec2 c=i+vec2(x,y),e=c+h(c)-g; float l=dot(e,e); if(l<b){b=l;d=e;id=c;} }
+  o=vec4(clamp(d*.6,-.5,.5)+.5,h(id+13.)); }`;
+const PUSH_FS = HEAD + `
+in vec2 uv; uniform vec4 uPtr; uniform float uPress; uniform vec4 uBurst[4]; out vec4 o; const float DT=1./60.;
+void main(){
+  vec4 s=texture(uPush,uv); vec2 p=(uv+round(uCam.xz/${PUSH}.-uv))*${PUSH}.;
+  s.zw+=(-s.xy*30.-s.zw*4.6)*DT;
+  vec2 a=uPtr.xy,ba=uPtr.zw-a; float k=sat(dot(p-a,ba)/max(dot(ba,ba),1e-6)); vec2 d=p-a-ba*k; float l=length(d), w=smoothstep(.62,.12,l)*uPress;
+  vec2 aim=(d/max(l,.02)*1.5+ba/max(length(ba),.05)*.9)*smoothstep(.7,.0,l); s.xy=mix(s.xy,aim,w*.30); s.zw*=1.-w*.5;
+  for(int i=0;i<4;i++){ vec2 e=p-uBurst[i].xy; float r=length(e),R=uBurst[i].z*8.; s.zw+=e/max(r,.05)*exp(-pow((r-R)*1.3,2.))*exp(-uBurst[i].z*1.7)*uBurst[i].w*70.*DT; }
+  s.xy+=s.zw*DT; vec2 q=abs(p-uCam.xz); s*=smoothstep(${PUSH / 2}.,${PUSH / 2 - 2}.,max(q.x,q.y)); o=clamp(s,-12.,12.);
+}`;
+
+const POST = `#version 300 es
+precision highp float; in vec2 uv; out vec4 o; uniform sampler2D uA,uB,uC; uniform vec2 uPxl; uniform float uK; uniform vec3 uSP;
+`;
+const DOWN_FS = POST + `void main(){ vec3 c=vec3(0); for(int i=0;i<4;i++){ vec3 s=min(texture(uA,uv+(vec2(i&1,i>>1)*2.-1.)*uPxl).rgb,vec3(12.)); if(uK>0.) s*=smoothstep(uK,uK*2.2,max(s.r,max(s.g,s.b))); c+=s; } o=vec4(c*.25,1); }`;
+const UP_FS = POST + `void main(){ vec3 c=vec3(0); for(int y=-1;y<2;y++)for(int x=-1;x<2;x++) c+=texture(uA,uv+vec2(x,y)*uPxl).rgb*float((2-abs(x))*(2-abs(y))); o=vec4(c/16.,1); }`;
+const SHAFT_FS = POST + `void main(){ vec2 d=(uSP.xy-uv)/26.; float j=fract(52.98*fract(dot(gl_FragCoord.xy,vec2(.0671,.00584)))); vec2 p=uv+d*j; vec3 c=vec3(0); float w=1.;
+  for(int i=0;i<26;i++){ c+=min(texture(uA,p).rgb,vec3(3.))*w; w*=.95; p+=d; } o=vec4(c*uSP.z/26.,1); }`;
+const FINAL_FS = POST + `
+void main(){ vec3 c=texture(uA,uv).rgb+texture(uB,uv).rgb*.055+texture(uC,uv).rgb*.42; vec2 q=uv-.5; c*=1.-dot(q,q)*.55;
+  c=min(max(c,0.),60.)*.80; c=(c*(2.51*c+.03))/(c*(2.43*c+.59)+.14); c=pow(clamp(c,0.,1.),vec3(1./2.2));
+  c=mix(c,c*c*(3.-2.*c),.16); float l=dot(c,vec3(.3,.6,.1)); c=mix(vec3(l),c,1.04);
+  o=vec4(c+(fract(52.98*fract(dot(gl_FragCoord.xy,vec2(.0671,.00584))))-.5)/255.,1); }`;
+
+// ------------------------------------------------------------------ WebGL
+const $ = id => document.getElementById(id), canvas = $('gl');
+function fail(m) { $('err').textContent = m; $('err').style.display = 'grid'; throw new Error(m); }
+const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, powerPreference: 'high-performance' });
+if (!gl) fail('This demo needs WebGL2.');
+if (!gl.getExtension('EXT_color_buffer_float')) fail('This GPU cannot render to float textures.');
+gl.bindVertexArray(gl.createVertexArray());
+function program(vs, fs) {
+  const p = gl.createProgram();
+  for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) fail('Shader error:\n' + gl.getShaderInfoLog(s));
+    gl.attachShader(p, s);
+  }
+  gl.linkProgram(p); if (!gl.getProgramParameter(p, gl.LINK_STATUS)) fail('Link error:\n' + gl.getProgramInfoLog(p));
+  const u = {}; let unit = 0;
+  for (let i = 0; i < gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); i++) {
+    const a = gl.getActiveUniform(p, i), tex = a.type === gl.SAMPLER_2D || a.type === gl.SAMPLER_2D_SHADOW;
+    u[a.name.replace('[0]', '')] = { loc: gl.getUniformLocation(p, a.name), type: a.type, unit: tex ? unit++ : -1 };
+  }
+  return { p, u };
+}
+const SET = { [gl.FLOAT]: (l, v) => gl.uniform1f(l, v), [gl.INT]: (l, v) => gl.uniform1i(l, v), [gl.FLOAT_VEC2]: (l, v) => gl.uniform2fv(l, v), [gl.FLOAT_VEC3]: (l, v) => gl.uniform3fv(l, v),
+  [gl.FLOAT_VEC4]: (l, v) => gl.uniform4fv(l, v), [gl.INT_VEC2]: (l, v) => gl.uniform2iv(l, v), [gl.FLOAT_MAT4]: (l, v) => gl.uniformMatrix4fv(l, false, v) };
+function use(prog, vals) {
+  gl.useProgram(prog.p);
+  for (const k in prog.u) { const u = prog.u[k], v = vals[k]; if (v === undefined) continue;
+    if (u.unit >= 0) { gl.activeTexture(gl.TEXTURE0 + u.unit); gl.bindTexture(gl.TEXTURE_2D, v.tex); gl.uniform1i(u.loc, u.unit); } else SET[u.type](u.loc, v); }
+}
+function target(w, h, { wrap = gl.CLAMP_TO_EDGE, filter = gl.LINEAR, mip = false, fmt = gl.RGBA16F } = {}) {
+  const tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tex); gl.texStorage2D(gl.TEXTURE_2D, mip ? Math.floor(Math.log2(Math.max(w, h))) + 1 : 1, fmt, w, h);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, mip ? gl.LINEAR_MIPMAP_LINEAR : filter); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap);
+  const fbo = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fbo); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); return { tex, fbo, w, h };
+}
+function bind(t) { gl.bindFramebuffer(gl.FRAMEBUFFER, t ? t.fbo : null); gl.viewport(0, 0, t ? t.w : canvas.width, t ? t.h : canvas.height); }
+function pass(prog, dst, vals) { bind(dst); use(prog, vals); gl.drawArrays(gl.TRIANGLES, 0, 3); }
+
+const P = { blade: program(BLADE_VS, BLADE_FS), bladeZ: program(BLADE_VS, DEPTH_FS), flower: program(FLOWER_VS, FLOWER_FS), flowerZ: program(FLOWER_VS, DEPTH_FS),
+  ground: program(GROUND_VS, GROUND_FS), sky: program(TRI_VS, SKY_FS), mote: program(MOTE_VS, MOTE_FS), push: program(TRI_VS, PUSH_FS),
+  down: program(TRI_VS, DOWN_FS), up: program(TRI_VS, UP_FS), shaft: program(TRI_VS, SHAFT_FS), final: program(TRI_VS, FINAL_FS) };
+const noise = target(512, 512, { wrap: gl.REPEAT, mip: true }), clump = target(1024, 1024, { wrap: gl.REPEAT, filter: gl.NEAREST, fmt: gl.RGBA8 });
+pass(program(TRI_VS, NOISE_FS), noise, {}); gl.bindTexture(gl.TEXTURE_2D, noise.tex); gl.generateMipmap(gl.TEXTURE_2D);
+pass(program(TRI_VS, CLUMP_FS), clump, {});
+let pushA = target(512, 512, { wrap: gl.REPEAT }), pushB = target(512, 512, { wrap: gl.REPEAT });
+const shadowMap = (() => { const tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tex); gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT24, 2048, 2048);
+  for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE], [gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE], [gl.TEXTURE_COMPARE_FUNC, gl.LEQUAL]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+  const fbo = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fbo); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, tex, 0); return { tex, fbo, w: 2048, h: 2048 }; })();
+
+// ------------------------------------------------------------- settings
+const S = {};
+for (const [key, label, min, max, val] of [['wind', 'Wind', 0, 2, .8], ['gust', 'Gusts', 0, 2, 1], ['dir', 'Direction', 0, 360, 35], ['height', 'Grass height', .3, 1.5, .85],
+  ['density', 'Density', .1, 1, .8], ['flowers', 'Flowers', 0, 1, .5], ['sun', 'Sun height', 3, 65, 15], ['trans', 'Backlight', 0, 2, 1]]) {
+  S[key] = val; const row = document.createElement('label'), name = document.createElement('span'), inp = document.createElement('input'); row.className = 'row'; name.textContent = label;
+  Object.assign(inp, { type: 'range', min, max, step: .01 }); inp.value = val; inp.oninput = () => S[key] = +inp.value; row.append(name, inp); $('sliders').append(row);
+}
+
+// ----------------------------------------------------------------- maths
+const V = { sub: (a, b) => a.map((x, i) => x - b[i]), add: (a, b, k = 1) => a.map((x, i) => x + b[i] * k), dot: (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2],
+  cross: (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]], norm: a => { const l = Math.hypot(...a) || 1; return a.map(x => x / l); } };
+const mul = (a, b) => { const o = new Float32Array(16); for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) for (let k = 0; k < 4; k++) o[c * 4 + r] += a[k * 4 + r] * b[c * 4 + k]; return o; };
+const view = (e, f, r, u) => new Float32Array([r[0], u[0], -f[0], 0, r[1], u[1], -f[1], 0, r[2], u[2], -f[2], 0, -V.dot(r, e), -V.dot(u, e), V.dot(f, e), 1]);
+const terrain = (x, z) => 1.7 * Math.sin(x * .031 + 1) * Math.cos(z * .027) + .7 * Math.sin(x * .071 + z * .053) + .2 * Math.sin(x * .19 - z * .13 + 2);
+
+// ---------------------------------------------------------------- camera
+let cam = [0, 0, 0], yaw = -1.36, pitch = -.07, eye = 1.25, basis = {}, FOV = 52 * Math.PI / 180; const keys = {};
+let scene, bloom = [], shaft, msaa = null;
+function resize() {
+  const q = +$('quality').value, k = [.7, 1, Math.min(devicePixelRatio || 1, 2)][q], w = Math.max(16, Math.round(innerWidth * k)), h = Math.max(16, Math.round(innerHeight * k));
+  canvas.width = w; canvas.height = h;
+  for (const t of [scene, shaft, ...bloom]) if (t) { gl.deleteTexture(t.tex); gl.deleteFramebuffer(t.fbo); }
+  if (msaa) { gl.deleteRenderbuffer(msaa.c); gl.deleteRenderbuffer(msaa.z); gl.deleteFramebuffer(msaa.fbo); }
+  scene = target(w, h); bloom = []; for (let i = 1; i < 7; i++) bloom.push(target(Math.max(2, w >> i), Math.max(2, h >> i)));
+  shaft = target(Math.max(2, w >> 2), Math.max(2, h >> 2));
+  const n = Math.min(4, Math.max(0, ...gl.getInternalformatParameter(gl.RENDERBUFFER, gl.RGBA16F, gl.SAMPLES)));
+  msaa = { c: gl.createRenderbuffer(), z: gl.createRenderbuffer(), fbo: gl.createFramebuffer(), w, h }; gl.bindFramebuffer(gl.FRAMEBUFFER, msaa.fbo);
+  gl.bindRenderbuffer(gl.RENDERBUFFER, msaa.c); gl.renderbufferStorageMultisample(gl.RENDERBUFFER, n, gl.RGBA16F, w, h); gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, msaa.c);
+  gl.bindRenderbuffer(gl.RENDERBUFFER, msaa.z); gl.renderbufferStorageMultisample(gl.RENDERBUFFER, n, gl.DEPTH_COMPONENT24, w, h); gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, msaa.z);
+  if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) fail('Could not create the render target.');
+}
+function updateCamera() {
+  cam[1] = terrain(cam[0], cam[2]) + eye;
+  const f = [Math.cos(pitch) * Math.cos(yaw), Math.sin(pitch), Math.cos(pitch) * Math.sin(yaw)], r = V.norm(V.cross(f, [0, 1, 0])), u = V.cross(r, f), th = Math.tan(FOV / 2), as = canvas.width / canvas.height;
+  const n = .06, far = 900, proj = new Float32Array([1 / (th * as), 0, 0, 0, 0, 1 / th, 0, 0, 0, 0, -(far + n) / (far - n), -1, 0, 0, -2 * far * n / (far - n), 0]);
+  basis = { f, r, u, th, as, vp: mul(proj, view(cam, f, r, u)) };
+}
+// Tiles touching the view cone, nearest first so hidden blades are rejected early
+function visibleTiles(range) {
+  const { f, r, u, th, as } = basis, hx = Math.hypot(1, th * as), hy = Math.hypot(1, th), R = TILE * .78 + .6, out = [], n = Math.ceil(range / TILE), cx = Math.floor(cam[0] / TILE), cz = Math.floor(cam[2] / TILE);
+  for (let z = -n; z <= n; z++) for (let x = -n; x <= n; x++) {
+    const wx = (cx + x + .5) * TILE, wz = (cz + z + .5) * TILE, d = [wx - cam[0], terrain(wx, wz) + .4 - cam[1], wz - cam[2]], dist = Math.hypot(...d);
+    if (dist - R > range) continue;
+    const a = V.dot(d, f), b = Math.abs(V.dot(d, r)), c = Math.abs(V.dot(d, u));
+    if (a < -R || b - a * th * as > R * hx || c - a * th > R * hy) continue;
+    out.push({ t: [cx + x, cz + z], d: Math.max(.1, dist - TILE * .72) });
+  }
+  return out.sort((a, b) => a.d - b.d);
+}
+
+// ----------------------------------------------------------- interaction
+let ptr = null, lastHit = null, hit = null, drag = null, pressed = 0; const bursts = [0, 1, 2, 3].map(() => [0, 0, 99, 0]); let nextBurst = 0;
+function pick(px, py) {
+  const { f, r, u, th, as } = basis, x = (px / innerWidth * 2 - 1) * th * as, y = (1 - py / innerHeight * 2) * th, d = V.norm(V.add(V.add(f, r, x), u, y));
+  for (let t = .3; t < 18; t += .08) { const p = V.add(cam, d, t); if (p[1] < terrain(p[0], p[2]) + S.height * .3) return [p[0], p[2]]; } return null;
+}
+canvas.onpointerdown = e => { canvas.setPointerCapture(e.pointerId); drag = { x: e.clientX, y: e.clientY, moved: 0 }; canvas.classList.add('drag'); };
+canvas.onpointermove = e => {
+  if (drag) { const dx = e.clientX - drag.x, dy = e.clientY - drag.y; drag.moved += Math.abs(dx) + Math.abs(dy); drag.x = e.clientX; drag.y = e.clientY;
+    if (drag.moved > 5) { yaw -= dx * .0028; pitch = Math.max(-1.3, Math.min(.7, pitch + dy * .0028)); } }
+  ptr = [e.clientX, e.clientY];
+};
+canvas.onpointerup = e => { if (drag && drag.moved <= 5) { const h = pick(e.clientX, e.clientY); if (h) burst(h); } drag = null; canvas.classList.remove('drag'); };
+canvas.onpointercancel = () => { drag = null; canvas.classList.remove('drag'); }; canvas.onpointerleave = () => { ptr = null; };
+canvas.addEventListener('wheel', e => { e.preventDefault(); eye = Math.max(.35, Math.min(6, eye * Math.exp(e.deltaY * .001))); }, { passive: false });
+const burst = h => { bursts[nextBurst] = [h[0], h[1], 0, 1]; nextBurst = (nextBurst + 1) % 4; };
+addEventListener('keydown', e => { if (!/INPUT|SELECT/.test(e.target.tagName)) keys[e.code] = 1; }); addEventListener('keyup', e => { keys[e.code] = 0; }); addEventListener('blur', () => { for (const k in keys) keys[k] = 0; });
+$('quality').onchange = resize; let rt; addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(resize, 120); });
+
+// ------------------------------------------------------------------ loop
+let time = 0, wo = [0, 0], G = {};
+function globals() {
+  const el = S.sun * Math.PI / 180, az = -1.62, sun = [Math.cos(el) * Math.cos(az), Math.sin(el), Math.cos(el) * Math.sin(az)], w = Math.min(1, Math.max(0, (S.sun - 2) / 38)), k = 2.6 + 1.5 * w;
+  const sunCol = [1, .56 + .36 * w ** .7, .24 + .58 * w ** .8].map(x => x * k), a = S.dir * Math.PI / 180;
+  // shadow camera, snapped to texels so shadows do not crawl
+  const flat = V.norm([basis.f[0], 0, basis.f[2]]), c = V.add(cam, flat, SHADOW * .72); c[1] = terrain(c[0], c[2]) + .3;
+  const f = sun.map(x => -x), r = V.norm(V.cross(f, [0, 1, 0])), u = V.cross(r, f), q = 2 * SHADOW / 2048, snap = (v, s) => V.add(c, v, Math.round(s / q) * q - s);
+  const c1 = snap(r, V.dot(c, r)), s2 = V.dot(c1, u), c2 = V.add(c1, u, Math.round(s2 / q) * q - s2), D = 40;
+  const ortho = new Float32Array([1 / SHADOW, 0, 0, 0, 0, 1 / SHADOW, 0, 0, 0, 0, -1 / D, 0, 0, 0, 0, 1]);
+  G = { uVP: basis.vp, uSVP: mul(ortho, view(c2, f, r, u)), uCam: cam, uSun: sun, uSunCol: sunCol, uWO: wo, uWDir: [Math.cos(a), Math.sin(a)], uTime: time, uWind: S.wind, uGust: S.gust, uHeight: S.height,
+    uDensity: S.density * [.5, 1, 1][+$('quality').value], uTrans: S.trans, uPix: 2 * basis.th / canvas.height, uNoise: noise, uClump: clump, uPush: pushA, uShadow: shadowMap };
+  G.center = c;
+}
+const densityAt = d => Math.min(1, (8 / d) ** 1.5) * G.uDensity;
+let drawn = 0;
+function drawBlades(prog, tiles, g, segs) {
+  use(prog, g); let last = 0; drawn = 0;
+  for (const { t, d } of tiles) { const s = segs(d), n = Math.min(PER_TILE, Math.ceil(densityAt(d) * PER_TILE)); if (s !== last) gl.uniform1i(prog.u.uSeg.loc, last = s);
+    gl.uniform2i(prog.u.uTile.loc, t[0], t[1]); gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, s * 2 + 1, n); drawn += n; }
+}
+function drawFlowers(prog, tiles, g, near) {
+  if (!S.flowers) return; use(prog, { ...g, uFlowers: S.flowers }); let mode = -1;
+  for (const { t, d } of tiles) { if (d > 92) break; const far = +(d > near); if (far !== mode) gl.uniform1i(prog.u.uFar.loc, mode = far); gl.uniform2i(prog.u.uTile.loc, t[0], t[1]); gl.drawArraysInstanced(gl.TRIANGLES, 0, far ? 6 : 438, FLOWERS); }
+}
+function render() {
+  globals(); gl.disable(gl.BLEND);
+  const tiles = visibleTiles(RANGE);
+  // shadow map
+  gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL); bind(shadowMap); gl.clear(gl.DEPTH_BUFFER_BIT);
+  const st = [], R = SHADOW * 1.15, c = G.center;
+  for (let z = Math.floor((c[2] - R) / TILE); z <= (c[2] + R) / TILE; z++) for (let x = Math.floor((c[0] - R) / TILE); x <= (c[0] + R) / TILE; x++) {
+    const wx = (x + .5) * TILE, wz = (z + .5) * TILE; if (Math.hypot(wx - c[0], wz - c[2]) > R + TILE) continue; st.push({ t: [x, z], d: Math.max(.1, Math.hypot(wx - cam[0], wz - cam[2]) - TILE * .72) }); }
+  const sg = { ...G, uVP: G.uSVP, uShadow: undefined }; drawBlades(P.bladeZ, st, sg, () => 3); drawFlowers(P.flowerZ, st, sg, 99);
+  // scene
+  bind(msaa); gl.clear(gl.DEPTH_BUFFER_BIT);
+  drawBlades(P.blade, tiles, G, d => d < 7 ? 7 : d < 18 ? 4 : d < 45 ? 2 : 1); const count = drawn;
+  gl.enable(gl.SAMPLE_ALPHA_TO_COVERAGE); drawFlowers(P.flower, tiles, G, 20); gl.disable(gl.SAMPLE_ALPHA_TO_COVERAGE);
+  use(P.ground, G); gl.drawArrays(gl.TRIANGLES, 0, 150 * 150 * 6);
+  const { f, r, u, th, as } = basis; use(P.sky, { ...G, uF: f, uR: r.map(x => x * th * as), uU: u.map(x => x * th) }); gl.drawArrays(gl.TRIANGLES, 0, 3);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE); gl.depthMask(false); use(P.mote, { ...G, uRes: canvas.height }); gl.drawArrays(gl.POINTS, 0, 260); gl.depthMask(true); gl.disable(gl.BLEND); gl.disable(gl.DEPTH_TEST);
+  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, msaa.fbo); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, scene.fbo); gl.blitFramebuffer(0, 0, msaa.w, msaa.h, 0, 0, msaa.w, msaa.h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+  // post
+  let src = scene; bloom.forEach((b, i) => { pass(P.down, b, { uA: src, uPxl: [.5 / b.w, .5 / b.h], uK: i ? 0 : .9 }); src = b; });
+  const front = V.dot(G.uSun, f), sp = [.5 + V.dot(G.uSun, r) / Math.max(front, .05) / (th * as) / 2, .5 + V.dot(G.uSun, u) / Math.max(front, .05) / th / 2];
+  pass(P.shaft, shaft, { uA: bloom[1], uSP: [...sp, Math.max(0, Math.min(1, (front - .25) * 2)) * Math.max(0, 1.35 - S.sun / 50)] });
+  gl.enable(gl.BLEND); for (let i = bloom.length - 1; i > 0; i--) pass(P.up, bloom[i - 1], { uA: bloom[i], uPxl: [1 / bloom[i].w, 1 / bloom[i].h] }); gl.disable(gl.BLEND);
+  pass(P.final, null, { uA: scene, uB: bloom[0], uC: shaft });
+  return count;
+}
+const STEP = 1 / 60;
+function step() {
+  time += STEP; const a = S.dir * Math.PI / 180, sp = (.25 + .75 * S.wind) * STEP; wo = [wo[0] + Math.cos(a) * sp, wo[1] + Math.sin(a) * sp];
+  const fw = (keys.KeyW || keys.ArrowUp ? 1 : 0) - (keys.KeyS || keys.ArrowDown ? 1 : 0) + ($('walk').checked ? .45 : 0), st = (keys.KeyD || keys.ArrowRight ? 1 : 0) - (keys.KeyA || keys.ArrowLeft ? 1 : 0), v = (keys.ShiftLeft ? 7 : 2.6) * STEP;
+  if (fw || st) { cam[0] += (Math.cos(yaw) * fw - Math.sin(yaw) * st) * v; cam[2] += (Math.sin(yaw) * fw + Math.cos(yaw) * st) * v; }
+  updateCamera(); hit = ptr && !drag ? pick(...ptr) : null; const from = lastHit && hit ? lastHit : hit || [0, 0];
+  for (const b of bursts) b[2] += STEP;
+  gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND);
+  pass(P.push, pushB, { uPush: pushA, uCam: cam, uPtr: [...from, ...(hit || [0, 0])], uPress: hit ? 1 : 0, uBurst: bursts.flat() }); [pushA, pushB] = [pushB, pushA]; lastHit = hit;
+}
+let prev = 0, acc = 0, fc = 0, ft = 0;
+function frame(now) {
+  requestAnimationFrame(frame); acc += Math.min(.05, (now - prev) / 1000 || 0); prev = now;
+  while (acc >= STEP) { step(); acc -= STEP; }
+  const n = render(); fc++;
+  if (now - ft > 500) { $('fps').textContent = `${Math.round(fc * 1000 / (now - ft))} fps, ${Math.round(n / 1000)}k blades at ${canvas.width}×${canvas.height}`; fc = 0; ft = now; }
+}
+resize(); updateCamera(); for (let i = 0; i < 60; i++) step(); requestAnimationFrame(frame);
+</script>
+</body>
+</html>

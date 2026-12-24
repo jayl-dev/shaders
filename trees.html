@@ -1,0 +1,435 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Top-Down Tree Shader</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #2a2118; font: 13px/1.4 system-ui, sans-serif; color: #f1f2e8; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  #gl { touch-action: none; cursor: crosshair; }
+  #overlay { pointer-events: none; }
+  #panel { position: fixed; top: 12px; right: 12px; width: 236px; max-height: calc(100% - 24px); overflow: auto; background: rgba(24,28,18,.87); border-radius: 8px; padding: 12px; }
+  #panel summary { cursor: pointer; font-weight: 600; }
+  #tools { display: grid; grid-template-columns: repeat(2,1fr); gap: 4px; margin: 10px 0 6px; }
+  #actions { display: grid; grid-template-columns: repeat(2,1fr); gap: 4px; margin: 8px 0; }
+  button, select { font: inherit; color: inherit; background: #363c29; border: 1px solid #525a40; border-radius: 5px; padding: 6px 4px; cursor: pointer; }
+  button:hover { background: #434a33; }
+  button[aria-pressed=true] { background: #e9ead6; color: #1f2415; border-color: #e9ead6; }
+  button:disabled { opacity: .45; cursor: default; }
+  :focus-visible { outline: 2px solid #d9d27a; outline-offset: 1px; }
+  #hint { min-height: 36px; margin: 0 0 8px; color: #c3c8b2; }
+  .row { display: grid; grid-template-columns: 82px 1fr; align-items: center; gap: 8px; margin: 5px 0; }
+  .row[hidden] { display: none; }
+  .row input { width: 100%; accent-color: #d9d27a; }
+  .check { display: flex; gap: 6px; align-items: center; margin: 8px 0; cursor: pointer; }
+  .check input { accent-color: #d9d27a; }
+  #fps { margin-top: 8px; color: #c3c8b2; font-variant-numeric: tabular-nums; }
+  #err { position: fixed; inset: 0; display: none; place-content: center; padding: 24px; white-space: pre-wrap; background: #2a2118; }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<canvas id="overlay"></canvas>
+<details id="panel" open>
+  <summary>Tree controls</summary>
+  <div id="tools"><button data-tool="plant">Plant trees</button><button data-tool="erase">Erase</button><button data-tool="touch" style="grid-column:span 2">Touch</button></div>
+  <p id="hint"></p>
+  <div id="drawopts">
+    <label class="row"><span>Stroke size</span><input type="range" id="size" min="0.4" max="5" step="0.05" value="1.8"></label>
+    <label class="row" id="kindRow"><span>Tree type</span><select id="kind"><option value="6">Mixed forest</option><option value="0">Oak</option><option value="1">Fir</option><option value="2">Birch</option><option value="3">Red maple</option><option value="4">Cherry blossom</option><option value="5">Bushes</option></select></label>
+    <label class="check" id="addRow"><input type="checkbox" id="additive" checked> Add to existing trees</label>
+  </div>
+  <div id="actions"><button id="undo" disabled>Undo stroke</button><button id="clear">Clear all</button></div>
+  <div id="sliders"></div>
+  <label class="row"><span>Quality</span><select id="quality"><option value="0">Low</option><option value="1" selected>Medium</option><option value="2">High (retina)</option></select></label>
+  <button id="reset" style="width:100%;margin-top:8px">Reset forest</button>
+  <div id="fps"></div>
+</details>
+<div id="err"></div>
+<script>
+'use strict';
+/* HOW IT WORKS
+   Every tree is real 3D geometry seen from above. Its crown is a set of leafy lobes, each
+   on its own branch, covered in small cards that the fragment shader cuts into leaves.
+   Trees are a plain list, so planting, erasing and undo just edit that list.
+   push   - damped springs that let the pointer and wind bursts shove the crowns
+   litter - fallen leaves and shade under each crown, redrawn when the list changes
+   One unit is one metre. Screen up is -z, height is +y.                          */
+
+const FIELD = [48, 24], HALF = 9, PUSH = 64, MAP = 2048, LOBES = 18, MAX_TREES = 420, FALLING = 1600, BIRDS = 14, GRASS = .082;
+
+const HEAD = `#version 300 es
+precision highp float; precision highp int; precision highp sampler2D; precision highp sampler2DShadow;
+uniform mat4 uVP,uSVP; uniform vec3 uView,uSun,uSunCol; uniform vec2 uWO,uWDir; uniform float uTime,uWind,uGust,uPix,uSeason;
+uniform sampler2D uNoise,uPush,uLitter; uniform sampler2DShadow uShadow;
+const vec2 FIELD=vec2(${FIELD.map(x => x + '.')});
+float sat(float x){ return clamp(x,0.,1.); }
+uvec3 pcg(uvec3 v){ v=v*1664525u+1013904223u; v.x+=v.y*v.z; v.y+=v.z*v.x; v.z+=v.x*v.y; v^=v>>16u; v.x+=v.y*v.z; v.y+=v.z*v.x; v.z+=v.x*v.y; return v; }
+vec3 rnd(int a,int b,int c){ return vec3(pcg(uvec3(uint(a+40000),uint(b+40000),uint(c)))>>8u)/16777216.; }
+float h1(vec2 p){ vec3 q=fract(p.xyx*.1031); q+=dot(q,q.yzx+33.33); return fract((q.x+q.y)*q.z); }
+vec2 h2(vec2 p){ return vec2(h1(p),h1(p+37.7)); }
+vec2 fieldUV(vec2 p){ return p/FIELD+.5; }
+vec3 wind(vec2 p){                                                   // xy: push, z: gust strength
+  float g=textureLod(uNoise,(p-uWO*7.)/70.,0.).r, m=textureLod(uNoise,(p-uWO*5.)/26.+.37,0.).g;
+  float gust=smoothstep(.42,.64,g), f=uWind*(.16+uGust*gust*(.6+.8*m)), a=(m-.5)*1.4;
+  return vec3(mat2(cos(a),sin(a),-sin(a),cos(a))*uWDir*f,gust*min(uWind*uGust,1.5)); }
+float trail(vec2 p){ float y=p.y-(sin(p.x*.20)*2.3+sin(p.x*.47+1.)*.7+.6); return smoothstep(1.15,.35,abs(y)+(textureLod(uNoise,p/7.,0.).r-.5)*2.2+(textureLod(uNoise,p/1.6,0.).g-.5)*.7); }
+`;
+const LIGHT = `
+float shadow(vec3 wp,float bias){
+  vec3 s=(uSVP*vec4(wp,1.)).xyz*.5+.5; vec2 e=abs(s.xy*2.-1.); if(max(e.x,e.y)>.995) return 1.;
+  s.z-=bias; float r=textureLod(uShadow,s,0.); vec2 o=vec2(1.7,.7)/${MAP}.;
+  r+=textureLod(uShadow,vec3(s.xy+o,s.z),0.)+textureLod(uShadow,vec3(s.xy-o,s.z),0.)+textureLod(uShadow,vec3(s.xy+vec2(-o.y,o.x),s.z),0.)+textureLod(uShadow,vec3(s.xy-vec2(-o.y,o.x),s.z),0.);
+  return r*.2; }
+float clouds(vec2 p){ return mix(.42,1.,smoothstep(.38,.55,textureLod(uNoise,(p-uWO*3.5)/95.+.13,0.).g)); }
+vec3 ambient(vec3 n){ return mix(vec3(.10,.11,.06),vec3(.42,.54,.74),n.y*.5+.5); }
+`;
+const TREE = `
+uniform vec4 uTree; uniform vec4 uShape; uniform int uKind; uniform vec4 uLobe[${LOBES}];   // tree: x,z,seed,grow  shape: radius,height,lobes,size
+vec3 sway(vec3 p,float ph){                                          // trunk bends as a whole, each branch adds its own beat
+  vec3 w=wind(uTree.xy); vec2 pu=textureLod(uPush,(uTree.xy+p.xz)/${PUSH}.,0.).rg; float k=pow(max(p.y,0.)/6.,1.4), a=length(w.xy);
+  vec2 d=w.xy*k*.42+vec2(sin(uTime*1.25+uTree.z*6.3),cos(uTime*1.07+uTree.z*9.1))*k*(.02+.07*a)+vec2(sin(uTime*2.7+ph),cos(uTime*2.3+ph*1.7))*(.008+.045*a)*sat(p.y*.6)+pu*(.35+k)*sat(p.y);
+  p.xz+=d; p.y-=dot(d,d)*.16; return vec3(uTree.x,0.,uTree.y)+p*uTree.w; }
+`;
+const LEAF_VS = HEAD + TREE + `
+uniform int uCount; uniform float uCast; out vec3 vP,vN; out vec4 vC; out vec4 vU;      // vC: colour, occlusion   vU: uv, random, light through
+void main(){
+  gl_Position=vec4(2.,2.,2.,1.); vP=vN=vec3(0); vC=vU=vec4(0); int id=gl_InstanceID,sd=int(uTree.z*9973.); vec3 r=rnd(id,sd,0),q=rnd(id,sd,1);
+  vec2 uv=vec2(gl_VertexID&1,gl_VertexID>>1)*2.-1.; vec3 p,n,X,Y,N; float ao,sx,sy,ph; int L=int(uShape.z); vec3 col;
+  if(uKind==1){                                                      // fir: spiral of drooping boughs with flat sprays of needles
+    int B=96,b=id%B; vec3 br=rnd(b,sd,7); float u=(float(b)+.5)/float(B), y=uShape.y*(1.-.90*u), len=uShape.x*(.05+.95*pow(u,.78))*(.80+.34*br.x), a=float(b)*2.39996+uTree.z*6.3+(br.y-.5)*.5;
+    float s=sqrt(mix(.02,1.,(float(id/B)+r.x)/float(uCount/B))), side=(id/B&1)==0?1.:-1.; vec3 D=vec3(cos(a),0.,sin(a)),S=vec3(-D.z,0.,D.x); if(s>.94) side*=.15;
+    float dr=.30+.18*u; p=D*len*s+vec3(0.,y-len*dr*s*s+len*.10*s*s*s*s,0.); vec3 T=normalize(D+vec3(0.,-dr*1.5*s,0.)); float tl=(.10+.34*len*(1.-s*.72))*(.75+.4*r.y);
+    Y=normalize(T*.75+S*side*.85+vec3(0.,-.10+.2*(r.z-.5),0.)); X=normalize(cross(Y,vec3(0.,1.,0.)+(q-.5)*.6)); n=normalize(cross(X,Y)); if(n.y<0.) n=-n;
+    p+=Y*tl*.5; sx=.055+.03*r.z; sy=tl*.56; ph=a*3.; N=normalize(n*.7+D*.75*u+vec3(0.,.25,0.)+Y*.25); ao=mix(.16,1.,smoothstep(.05,.85,s))*mix(1.,.72,u);
+    col=mix(vec3(.013,.040,.021),vec3(.040,.088,.034),s*s)*(.8+.4*br.z); col=mix(col,vec3(.085,.155,.050),smoothstep(.75,1.,s)*.6);
+  } else {
+    int i=id%L; vec4 lb=uLobe[i]; vec3 lr=rnd(i,sd,5); float dy=mix(-.50,1.,pow(r.x,.85)),rr=sqrt(1.-min(dy*dy,1.)),a=6.2832*r.y; vec3 dir=vec3(cos(a)*rr,dy,sin(a)*rr);
+    float bumpy=1.+.16*sin(a*3.+lr.x*20.)*rr; p=lb.xyz+dir*lb.w*vec3(1.,.74,1.)*bumpy*(1.06-.42*r.z*r.z);
+    float bury=0.; for(int j=0;j<L;j++) if(j!=i){ vec3 e=(p-uLobe[j].xyz)/vec3(1.,.74,1.); bury=max(bury,1.-length(e)/uLobe[j].w); }
+    ao=mix(.20,1.,smoothstep(-.45,.75,dy))*(1.-.72*sat(bury*2.4))*mix(1.,.62,r.z*r.z);
+    ph=lr.y*6.3; float g=wind(uTree.xy).z; n=normalize(dir*.6+vec3(0.,.75,0.)+(q-.5)*1.25+.22*(.2+g)*vec3(sin(uTime*(7.+4.*q.x)+q.y*40.),0.,cos(uTime*(6.+4.*q.y)+q.x*40.)));
+    float t=6.2832*q.z; X=normalize(cross(n,vec3(cos(t),.2,sin(t)))); Y=cross(n,X); N=normalize(dir*.95+n*.55+normalize(vec3(p.x,.6*uShape.x,p.z))*.35);
+    sx=sy=(uKind==0?.185:uKind==2?.135:uKind==3?.175:uKind==4?.165:.120)*(.78+.45*q.x)*mix(.85,1.,uShape.w);
+    float lv=lr.z*.6+r.z*.4, tv=rnd(sd,3,9).x; vec3 c0,c1,ca;
+    if(uKind==0){ c0=vec3(.034,.078,.014); c1=vec3(.082,.142,.024); ca=mix(vec3(.36,.15,.025),vec3(.22,.085,.02),lv); }
+    else if(uKind==2){ c0=vec3(.075,.135,.022); c1=vec3(.155,.215,.040); ca=mix(vec3(.58,.36,.025),vec3(.46,.22,.02),lv); }
+    else if(uKind==3){ c0=vec3(.20,.026,.014); c1=vec3(.38,.080,.020); ca=mix(vec3(.50,.045,.012),vec3(.40,.13,.015),lv); }
+    else if(uKind==4){ c0=vec3(.66,.27,.37); c1=vec3(.84,.56,.63); ca=mix(vec3(.36,.12,.03),vec3(.42,.20,.04),lv); }
+    else { c0=vec3(.030,.070,.020); c1=vec3(.075,.125,.030); ca=mix(vec3(.30,.10,.02),vec3(.24,.17,.03),lv); }
+    col=mix(c0,c1,lv)*(.82+.36*tv); float turn=smoothstep(0.,.35,uSeason*1.25-.12-(r.z*.35+lr.x*.30+tv*.25)); col=mix(col,ca*(.75+.5*q.y),turn);
+    if(q.y<smoothstep(.62,1.,uSeason)*.88) return;                   // bare by the end of the season
+  }
+  sx*=smoothstep(0.,.9,uTree.w)/max(uTree.w,.05)*max(uTree.w,.0); sy*=min(uTree.w,1.); p=sway(p,ph)+(X*uv.x*sx+Y*uv.y*sy);
+  vP=p; vN=N; vC=vec4(col,ao); vU=vec4(uv,q.x,r.y); gl_Position=(uCast>.5?uSVP:uVP)*vec4(p,1.);
+}`;
+// Cuts a card into leaves. x: signed coverage, y: shading, z: which leaf
+const CUT = `
+uniform int uKind; in vec4 vU;
+vec3 cut(){
+  vec2 p=vU.xy; float best=-1.,sh=1.,who=0.;
+  if(uKind==1){ float y=p.y*.5+.5,x=abs(p.x); float edge=(.95-.55*y)*smoothstep(0.,.10,y)*smoothstep(1.02,.90,y); float needle=.5+.5*sin((y*2.2-x*.55)*34.); return vec3(edge-x-.30*needle*smoothstep(.15,.5,x),mix(1.25,.72,smoothstep(0.,.45,x))*(.72+.5*needle),0.); }
+  if(uKind==4){ for(int i=0;i<5;i++){ float a=float(i)*1.2566+vU.z*6.3; vec2 q=p-(i==4?vec2(0):vec2(cos(a*1.25),sin(a*1.25))*.56); float r=length(q),t=atan(q.y,q.x)+a; float e=.43*(.74+.26*abs(cos(t*2.5)))-r; if(e>best){ best=e; sh=mix(.62,1.12,smoothstep(.05,.26,r)); who=float(i); } } return vec3(best,sh,who); }
+  if(uKind==3){ for(int i=0;i<4;i++){ float a=float(i)*1.5708+vU.z*6.3; vec2 q=p-vec2(cos(a),sin(a))*.48; float r=length(q),t=atan(q.y,q.x)-a; float s=pow(abs(cos(t*2.5)),.8); float e=(.17+.36*s)*(.75+.25*cos(t))-r; if(e>best){ best=e; sh=.84+.3*smoothstep(.6,1.,s); who=float(i); } } return vec3(best,sh,who); }
+  for(int i=0;i<6;i++){ float a=float(i)*1.0472+vU.z*6.3; vec2 d=vec2(cos(a),sin(a)),q=vec2(dot(p,vec2(-d.y,d.x)),dot(p,d)-.10); float y=q.y/.88; if(y<=0.||y>=1.) continue;
+    float w=(uKind==0?.27*(1.+.16*sin(y*22.)):uKind==2?.23:.25)*pow(sin(3.1416*pow(y,.8)),.8); float e=w-abs(q.x); if(e>best){ best=e; sh=1.-.28*exp(-q.x*q.x*900.)+.35*q.x/max(w,.01)*.6; who=float(i); } }
+  return vec3(best,sh,who); }
+`;
+const LEAF_FS = HEAD + LIGHT + CUT + `
+in vec3 vP,vN; in vec4 vC; out vec4 o; uniform float uGlow;
+void main(){
+  vec3 k=cut(); float a=sat(k.x/max(fwidth(k.x),.02)+.5); if(a<.05) discard;
+  float j=fract(sin(k.z*12.9+vU.z*78.)*437.5); vec3 N=normalize(normalize(vN)+.35*vec3(cos(k.z*2.1+vU.z*9.),0.,sin(k.z*2.1+vU.z*9.))), alb=vC.rgb*k.y*(.78+.44*j);
+  float sh=shadow(vP,.0011)*clouds(vP.xz), nl=dot(N,uSun), ao=vC.a; vec3 H=normalize(uSun+uView);
+  vec3 c=alb*(uSunCol*sh*sat((nl+.22)/1.22)*mix(.55,1.,ao)+ambient(N)*ao*ao*1.25);
+  c+=alb*(uKind==4?vec3(1.1,.75,.85):uKind==3?vec3(1.6,.9,.5):vec3(1.35,1.55,.5))*uSunCol*sh*uGlow*(sat(.35-nl)*.40+.10);                     // light through leaves
+  c+=uSunCol*sh*pow(sat(dot(N,H)),uKind==1?14.:26.)*(uKind==4?.02:.055)*ao+vec3(.4,.52,.7)*.022*ao;
+  o=vec4(c,a);
+}`;
+const LEAFZ_FS = `#version 300 es
+precision highp float; precision highp int;` + CUT + `void main(){ if(cut().x<0.) discard; }`;
+
+// Trunk, limbs and twigs: tapered tubes along a curve
+const WOOD_VS = HEAD + TREE + `
+uniform float uCast; out vec3 vP,vN,vC;
+void main(){
+  int id=gl_InstanceID,sd=int(uTree.z*9973.),L=int(uShape.z); vec3 r=rnd(id,sd,21); vec3 A=vec3(0),B,C; float ra,rb,ph=0.,H=uShape.y;
+  if(id==0){ B=vec3((r.x-.5)*.3,H*(uKind==1?.97:.74),(r.y-.5)*.3); C=B*.5+vec3(r.y-.5,0.,r.z-.5)*(uKind==1?0.:.5); ra=(uKind==5?.03:uKind==2?.11:uKind==1?.13:.19)*uShape.w; rb=ra*(uKind==1?.12:.35); }
+  else if(uKind==1){ int b=id*2; vec3 br=rnd(b,sd,7); float u=(float(b)+.5)/96.,y=H*(1.-.90*u),len=uShape.x*(.05+.95*pow(u,.78))*(.80+.34*br.x),a=float(b)*2.39996+uTree.z*6.3+(br.y-.5)*.5,dr=.30+.18*u; vec3 D=vec3(cos(a),0.,sin(a));
+    A=vec3(0.,y,0.); B=D*len*.97+vec3(0.,y-len*(dr-.1),0.); C=D*len*.5+vec3(0.,y,0.); ra=.028; rb=.006; ph=a*3.; }
+  else if(id<=L){ vec4 l=uLobe[id-1]; B=l.xyz; A=vec3(0.,H*(uKind==5?.05:.26+.32*r.x),0.); C=mix(A,B,.5)+vec3(l.x,0.,l.z)*.16-vec3(0.,.05*H,0.); ra=.085*uShape.w*(uKind==5?.3:uKind==2?.55:1.); rb=ra*.3; ph=rnd(id-1,sd,5).y*6.3; }
+  else { int k=(id-L-1)%L; vec4 l=uLobe[k]; float a=6.283*r.x,y=mix(-.2,.9,r.y),q=sqrt(1.-y*y); vec3 d=vec3(cos(a)*q,y*.74,sin(a)*q); vec3 I=vec3(0.,H*(.26+.32*rnd(k+1,sd,21).x),0.);
+    A=mix(I,l.xyz,.62+.36*r.z); B=l.xyz+d*l.w*.95; C=mix(A,B,.5)+vec3(0.,.10,0.)+(r-.5)*.25; ra=.020*uShape.w; rb=.004; ph=rnd(k,sd,5).y*6.3; }
+  int v=gl_VertexID,seg=v/36,side=(v%36)/6,c=v%6; ivec2 cc=ivec2[6](ivec2(0,0),ivec2(1,0),ivec2(0,1),ivec2(0,1),ivec2(1,0),ivec2(1,1))[c]; float t=float(seg+cc.y)/4., an=6.2832*float(side+cc.x)/6.;
+  vec3 p=mix(mix(A,C,t),mix(C,B,t),t), T=normalize(mix(C-A,B-C,t)+vec3(0.,1e-3,0.)), X=normalize(cross(T,vec3(.31,.2,.93))), Y=cross(T,X), N=X*cos(an)+Y*sin(an);
+  float rad=mix(ra,rb,t)*(id==0&&t<.01?1.5:1.); p=sway(p,ph)+N*max(rad*uTree.w,uPix*.35); vP=p; vN=N; vC=vec3(t*length(B-A),an,mix(.35,1.,sat(p.y/H))); gl_Position=(uCast>.5?uSVP:uVP)*vec4(p,1.);
+}`;
+const WOOD_FS = HEAD + LIGHT + `
+uniform int uKind; in vec3 vP,vN,vC; out vec4 o;
+void main(){ vec3 N=normalize(vN); float n=texture(uNoise,vec2(vC.x*.35,vC.y*.4)).r,m=texture(uNoise,vP.xz*1.7).g; vec3 alb=mix(vec3(.050,.036,.026),vec3(.155,.120,.088),smoothstep(.3,.7,n))*(.6+.8*m);
+  if(uKind==2) alb=mix(vec3(.52,.50,.45),vec3(.05,.045,.04),smoothstep(.58,.64,texture(uNoise,vec2(vC.x*2.4,vC.y*.12)).g));
+  o=vec4(alb*(uSunCol*shadow(vP,.0011)*clouds(vP.xz)*sat(dot(N,uSun))+ambient(N)*vC.z*.8),1.); }`;
+const DEPTH_FS = `#version 300 es
+precision mediump float; void main(){}`;
+
+const GROUND_VS = HEAD + `out vec3 vP; void main(){ vec2 c=vec2(gl_VertexID&1,gl_VertexID>>1)*2.-1.; vP=vec3(c.x*FIELD.x*.6,0.,c.y*FIELD.y*.7); gl_Position=uVP*vec4(vP,1.); }`;
+const SOIL = `
+vec3 turf(vec2 p){ float a=textureLod(uNoise,p/19.,0.).r,b=textureLod(uNoise,p/5.3+.3,0.).g; vec3 c=mix(vec3(.036,.070,.014),vec3(.082,.118,.026),smoothstep(.3,.7,a*.6+b*.4)); return mix(c,vec3(.15,.125,.045),smoothstep(.55,.72,b)*.35+uSeason*.45); }
+`;
+const GROUND_FS = HEAD + LIGHT + SOIL + `
+in vec3 vP; out vec4 o;
+void main(){
+  vec2 p=vP.xz; mat2 M=mat2(.8,.6,-.6,.8); float a=texture(uNoise,p/1.9).r,b=texture(uNoise,M*p/.63).g,e=.03; float h0=texture(uNoise,p/2.7).r*.35,hx=texture(uNoise,(p+vec2(e,0))/2.7).r*.35,hy=texture(uNoise,(p+vec2(0,e))/2.7).r*.35;
+  vec3 N=normalize(vec3(h0-hx,e*1.3,h0-hy)); float d=trail(p); vec3 g=turf(p)*(.30+.9*b), soil=mix(vec3(.085,.058,.036),vec3(.185,.135,.088),smoothstep(.3,.7,a))*(.55+.9*b);
+  vec2 q=p*3.2,i=floor(q); for(int y=-1;y<2;y++)for(int x=-1;x<2;x++){ vec2 c=i+vec2(x,y),r=h2(c); if(h1(c+7.)>.22) continue; vec2 k=q-c-r; float an=atan(k.y,k.x),R=(.09+.20*r.x*r.x)*(1.+.14*sin(an*3.+r.y*20.)),m=1.-dot(k,k)/(R*R); if(m>0.&&d>.35){ N=normalize(vec3(k.x/R,sqrt(m)+.35,k.y/R)); soil=mix(vec3(.12,.11,.10),vec3(.25,.23,.20),r.y); } else soil*=1.-.3*smoothstep(-.8,0.,m); }
+  vec3 alb=mix(g,soil,d);
+  vec4 l=texture(uLitter,fieldUV(p)); vec3 lc=l.rgb/max(l.a,.02); alb=mix(alb,vec3(.050,.036,.022)*(.5+b),l.a*.65);
+  for(int k=0;k<4;k++){ float s=5.5+float(k)*1.3; vec2 c=mat2(cos(float(k)),sin(float(k)),-sin(float(k)),cos(float(k)))*p*s+float(k)*9.,ci=floor(c),r=h2(ci+float(k)*31.); if(r.x>l.a*.95) continue; float an=6.28*r.y; vec2 f=fract(c)-.5-(h2(ci+3.)-.5)*.35; f=mat2(cos(an),sin(an),-sin(an),cos(an))*f; // fallen leaves
+    float lf=.17*(1.-pow(abs(f.x)/.36,2.))-abs(f.y); alb=mix(alb,lc*(.55+.9*h1(ci+5.)),smoothstep(0.,.05,lf)*.9); }
+  float sh=shadow(vP,.0011)*clouds(p); o=vec4(alb*(uSunCol*sh*sat(dot(N,uSun))+ambient(N)*1.35*(1.-.50*l.a)),1.);
+}`;
+// Meadow grass between the trees, one instance per grid cell in view
+const GRASS_VS = HEAD + SOIL + `
+uniform ivec4 uGrid; out vec3 vP; out vec4 vC;
+void main(){
+  gl_Position=vec4(2.,2.,2.,1.); vP=vec3(0); vC=vec4(0); ivec2 c=uGrid.xy+ivec2(gl_InstanceID%uGrid.z,gl_InstanceID/uGrid.z); vec3 r=rnd(c.x,c.y,0),q=rnd(c.x,c.y,1); vec2 pos=(vec2(c)+r.xy)*${GRASS};
+  float l=textureLod(uLitter,fieldUV(pos),0.).a, d=trail(pos); if(q.x<max(d*1.25,l*.80)) return; float tall=textureLod(uNoise,pos/8.+.6,0.).g;
+  float h=(.09+.13*r.z+.45*smoothstep(.50,.72,tall)*(.4+r.z))*(1.-.6*d), a=6.283*q.y; vec3 w=wind(pos); vec2 pu=textureLod(uPush,pos/${PUSH}.,0.).rg;
+  bool bloom=fract(r.z*91.)<.055*smoothstep(.52,.66,textureLod(uNoise,pos/11.+.8,0.).r); if(bloom) h=.075;
+  vec2 lean=vec2(cos(a),sin(a))*(.35+.5*q.z)+w.xy*.9+pu*.5+.10*w.z*vec2(sin(uTime*6.+r.x*30.),cos(uTime*5.+r.y*30.)); float t=float(gl_VertexID>>1)*.5,x=gl_VertexID==4?0.:float(gl_VertexID&1)*2.-1.;
+  float s=length(lean),an=1.4*s/sqrt(1.+s*s)*t; vec2 D=lean/max(s,1e-3); vec3 p=vec3(pos.x,0.,pos.y)+h*t*vec3(D.x*sin(an),cos(an),D.y*sin(an)); p.xz+=vec2(-D.y,D.x)*x*max(.013*(1.-t*.4),uPix*.55);
+  vec3 col=turf(pos)*mix(.55,1.75,t)*(.75+.5*q.z)*(1.+w.z*.30*t); if(bloom){ col=(fract(q.x*37.)<.6?vec3(.62,.61,.54):vec3(.66,.45,.04))*(1.-.7*uSeason); p.xz+=vec2(-D.y,D.x)*x*.016; }
+  vP=p; vC=vec4(col,mix(.45,1.,t)*(1.-.5*l)); gl_Position=uVP*vec4(p,1.);
+}`;
+const GRASS_FS = HEAD + LIGHT + `in vec3 vP; in vec4 vC; out vec4 o; void main(){ float sh=shadow(vP,.0011)*clouds(vP.xz); o=vec4(vC.rgb*(uSunCol*sh*(.25+.60*uSun.y)+ambient(vec3(0,1,0))*1.3*vC.a),1.); }`;
+
+const LITTER_VS = HEAD + `uniform vec4 uAt; uniform vec4 uTint; out vec2 q; out vec2 w; void main(){ q=vec2(gl_VertexID&1,gl_VertexID>>1)*2.-1.; w=uAt.xy+q*uAt.z; gl_Position=vec4(w/FIELD*2.,0.,1.); }`;
+const LITTER_FS = HEAD + `uniform vec4 uTint; in vec2 q,w; out vec4 o; void main(){ float d=length(q)+(texture(uNoise,w/3.).r-.5)*.8; float a=smoothstep(1.,.25,d)*uTint.a; o=vec4(uTint.rgb*a,a); }`;
+// Leaves in the air: start and birth time, then drift, size and seed, then colour
+const FALL_VS = HEAD + `
+layout(location=0) in vec4 aP; layout(location=1) in vec4 aV; layout(location=2) in vec4 aC; uniform float uRes; out vec4 vC; out vec3 vR;
+void main(){ gl_Position=vec4(2.,2.,2.,1.); gl_PointSize=1.; vC=vec4(0); vR=vec3(0); float t=uTime-aP.w,life=11.; if(t<0.||t>life) return; float sp=.75+.5*aV.w, land=aP.y/sp, u=min(t,land);
+  vec3 p=aP.xyz; p.y=max(p.y-sp*u,.05); float f=u*2.1+aV.w*20.; p.xz+=aV.xy*(1.-exp(-1.6*u))/1.6+uWDir*uWind*.55*u+.26*vec2(sin(f),cos(f*.83));
+  vR=vec3(f*1.3,t<land?.35+.65*abs(sin(f*1.7)):.8,t<land?1.:0.); vC=vec4(aC.rgb,smoothstep(life,life-2.,t)*smoothstep(0.,.15,t)); gl_Position=uVP*vec4(p,1.); gl_PointSize=max(aV.z*uRes/${HALF}.,2.); }`;
+const FALL_FS = HEAD + `in vec4 vC; in vec3 vR; out vec4 o; void main(){ vec2 p=gl_PointCoord*2.-1.; p=mat2(cos(vR.x),sin(vR.x),-sin(vR.x),cos(vR.x))*p; p.y/=vR.y; float e=.5*(1.-p.x*p.x)-abs(p.y); float a=smoothstep(0.,.25,e)*vC.a; if(a<.02) discard; o=vec4(vC.rgb*(uSunCol*.62+vec3(.3,.38,.5)),a); }`;
+const BIRD_VS = HEAD + `
+uniform vec4 uBird[${BIRDS}]; uniform float uCast; out vec3 vN; out vec2 vC;
+void main(){ vec4 b=uBird[gl_InstanceID]; float id=float(gl_InstanceID),s=.52+.10*sin(id*7.),beat=uTime*(9.+sin(id*3.)*1.5)+id*2.,glide=smoothstep(-.2,.6,sin(uTime*.7+id*1.3)),f=sin(beat)*mix(.75,.10,glide)+.12;
+  // body, tail, then two-part wings; x is forward
+  const vec2 V[15]=vec2[15](vec2(.42,0),vec2(.02,.085),vec2(.02,-.085),vec2(.02,.085),vec2(-.46,.09),vec2(.02,-.085),vec2(.02,-.085),vec2(-.46,.09),vec2(-.46,-.09),vec2(.18,.05),vec2(-.14,.05),vec2(.12,.46),vec2(-.14,.05),vec2(-.12,.44),vec2(.12,.46));
+  int v=gl_VertexID; vec3 p; float m=1.; if(v<9) p=vec3(V[v].x,.02,V[v].y); else { int k=v-9; if(k>=9){ k-=9; m=-1.; } if(k<6){ vec2 q=V[9+k]; p=vec3(q.x,sin(f)*(q.y-.05),(.05+(q.y-.05)*cos(f))*m); } else { vec2 q=k==6?vec2(.12,.46):k==7?vec2(-.12,.44):vec2(-.20,1.02); float o1=.45; p=vec3(q.x,sin(f)*.41+sin(f*1.6)*max(q.y-.46,0.),(.05+.41*cos(f)+max(q.y-.46,0.)*cos(f*1.6))*m); } }
+  vN=vec3(0.,1.,-sin(f)*m*.8*float(v>8)); vC=vec2(abs(p.z),id); float c=cos(b.w),n=sin(b.w); p=vec3(p.x*c-p.z*n,p.y,p.x*n+p.z*c)*s+b.xyz; gl_Position=(uCast>.5?uSVP:uVP)*vec4(p,1.); }`;
+const BIRD_FS = HEAD + `in vec3 vN; in vec2 vC; out vec4 o; void main(){ vec3 a=mix(vec3(.055,.055,.065),vec3(.16,.155,.16),smoothstep(.0,.4,vC.x)*.7); o=vec4(a*(uSunCol*sat(dot(normalize(vN),uSun))+vec3(.3,.4,.55)),1.); }`;
+
+const NOISE_FS = `#version 300 es
+precision highp float; in vec2 uv; out vec4 o;
+float h(vec2 p,float P){ p=mod(p,P)+P*1.7; vec3 q=fract(p.xyx*.1031); q+=dot(q,q.yzx+33.33); return fract((q.x+q.y)*q.z); }
+float n(vec2 p,float P){ vec2 i=floor(p),f=fract(p); f=f*f*f*(f*(f*6.-15.)+10.); return mix(mix(h(i,P),h(i+vec2(1,0),P),f.x),mix(h(i+vec2(0,1),P),h(i+vec2(1,1),P),f.x),f.y); }
+float fb(vec2 u,float P){ float a=.52,s=0.; for(int i=0;i<5;i++){ s+=a*n(u*P,P); P*=2.; a*=.5; } return s; }
+void main(){ o=vec4(fb(uv,4.),fb(uv+.5,5.),0,1); }`;
+const TRI_VS = `#version 300 es
+out vec2 uv; void main(){ vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); uv=p; gl_Position=vec4(p*2.-1.,1.,1.); }`;
+const PUSH_FS = HEAD + `
+in vec2 uv; uniform vec4 uPtr; uniform float uPress; uniform vec4 uBurst[4]; out vec4 o; const float DT=1./60.;
+void main(){
+  vec4 s=texture(uPush,uv); vec2 p=(uv-round(uv))*${PUSH}.; s.zw+=(-s.xy*26.-s.zw*2.6)*DT;
+  vec2 a=uPtr.xy,ba=uPtr.zw-a; float k=sat(dot(p-a,ba)/max(dot(ba,ba),1e-6)); vec2 d=p-a-ba*k; float l=length(d),w=smoothstep(1.7,.2,l)*uPress;
+  vec2 aim=d/max(l,.1)*.55*smoothstep(1.8,0.,l)*smoothstep(0.,.5,l)+ba/max(length(ba),.1)*.5*w; s.xy=mix(s.xy,aim,w*.14); s.zw*=1.-w*.3;
+  for(int i=0;i<4;i++){ vec2 e=p-uBurst[i].xy; float r=length(e),R=uBurst[i].z*10.; s.zw+=e/max(r,.2)*exp(-pow((r-R)*.9,2.))*exp(-uBurst[i].z*1.5)*uBurst[i].w*26.*DT; }
+  s.xy+=s.zw*DT; o=clamp(s,-6.,6.);
+}`;
+const POST = `#version 300 es
+precision highp float; in vec2 uv; out vec4 o; uniform sampler2D uA,uB,uC; uniform vec2 uPxl; uniform float uK; uniform vec3 uSP;
+`;
+const DOWN_FS = POST + `void main(){ vec3 c=vec3(0); for(int i=0;i<4;i++){ vec3 s=min(texture(uA,uv+(vec2(i&1,i>>1)*2.-1.)*uPxl).rgb,vec3(12.)); if(uK>0.) s*=smoothstep(uK,uK*2.2,max(s.r,max(s.g,s.b))); c+=s; } o=vec4(c*.25,1); }`;
+const UP_FS = POST + `void main(){ vec3 c=vec3(0); for(int y=-1;y<2;y++)for(int x=-1;x<2;x++) c+=texture(uA,uv+vec2(x,y)*uPxl).rgb*float((2-abs(x))*(2-abs(y))); o=vec4(c/16.,1); }`;
+const FINAL_FS = POST + `
+void main(){ vec3 c=texture(uA,uv).rgb+texture(uB,uv).rgb*.035; vec2 q=uv-.5; c*=1.-dot(q,q)*.32;
+  c=min(max(c,0.),60.)*.86; c=(c*(2.51*c+.03))/(c*(2.43*c+.59)+.14); c=pow(clamp(c,0.,1.),vec3(1./2.2)); c=mix(c,c*c*(3.-2.*c),.18);
+  o=vec4(c+(fract(52.98*fract(dot(gl_FragCoord.xy,vec2(.0671,.00584))))-.5)/255.,1); }`;
+
+// ------------------------------------------------------------------ WebGL
+const $ = id => document.getElementById(id), canvas = $('gl');
+function fail(m) { $('err').textContent = m; $('err').style.display = 'grid'; throw new Error(m); }
+const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, powerPreference: 'high-performance' });
+if (!gl) fail('This demo needs WebGL2.');
+if (!gl.getExtension('EXT_color_buffer_float')) fail('This GPU cannot render to float textures.');
+gl.bindVertexArray(gl.createVertexArray());
+function program(vs, fs) {
+  const p = gl.createProgram();
+  for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) fail('Shader error:\n' + gl.getShaderInfoLog(s));
+    gl.attachShader(p, s);
+  }
+  gl.linkProgram(p); if (!gl.getProgramParameter(p, gl.LINK_STATUS)) fail('Link error:\n' + gl.getProgramInfoLog(p));
+  const u = {}; let unit = 0;
+  for (let i = 0; i < gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); i++) {
+    const a = gl.getActiveUniform(p, i), tex = a.type === gl.SAMPLER_2D || a.type === gl.SAMPLER_2D_SHADOW;
+    u[a.name.replace('[0]', '')] = { loc: gl.getUniformLocation(p, a.name), type: a.type, unit: tex ? unit++ : -1 };
+  }
+  return { p, u };
+}
+const SET = { [gl.FLOAT]: (l, v) => gl.uniform1f(l, v), [gl.INT]: (l, v) => gl.uniform1i(l, v), [gl.FLOAT_VEC2]: (l, v) => gl.uniform2fv(l, v), [gl.FLOAT_VEC3]: (l, v) => gl.uniform3fv(l, v),
+  [gl.FLOAT_VEC4]: (l, v) => gl.uniform4fv(l, v), [gl.INT_VEC2]: (l, v) => gl.uniform2iv(l, v), [gl.FLOAT_MAT4]: (l, v) => gl.uniformMatrix4fv(l, false, v) };
+function use(prog, vals) {
+  gl.useProgram(prog.p);
+  for (const k in prog.u) { const u = prog.u[k], v = vals[k]; if (v === undefined) continue;
+    if (u.unit >= 0) { gl.activeTexture(gl.TEXTURE0 + u.unit); gl.bindTexture(gl.TEXTURE_2D, v.tex); gl.uniform1i(u.loc, u.unit); } else SET[u.type](u.loc, v); }
+}
+function target(w, h, { wrap = gl.CLAMP_TO_EDGE, filter = gl.LINEAR, mip = false, fmt = gl.RGBA16F } = {}) {
+  const tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tex); gl.texStorage2D(gl.TEXTURE_2D, mip ? Math.floor(Math.log2(Math.max(w, h))) + 1 : 1, fmt, w, h);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, mip ? gl.LINEAR_MIPMAP_LINEAR : filter); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap);
+  const fbo = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fbo); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); return { tex, fbo, w, h };
+}
+function bind(t) { gl.bindFramebuffer(gl.FRAMEBUFFER, t ? t.fbo : null); gl.viewport(0, 0, t ? t.w : canvas.width, t ? t.h : canvas.height); }
+function pass(prog, dst, vals) { bind(dst); use(prog, vals); gl.drawArrays(gl.TRIANGLES, 0, 3); }
+const P = { leaf: program(LEAF_VS, LEAF_FS), leafZ: program(LEAF_VS, LEAFZ_FS), wood: program(WOOD_VS, WOOD_FS), woodZ: program(WOOD_VS, DEPTH_FS), ground: program(GROUND_VS, GROUND_FS), grass: program(GRASS_VS, GRASS_FS), litter: program(LITTER_VS, LITTER_FS),
+  fall: program(FALL_VS, FALL_FS), bird: program(BIRD_VS, BIRD_FS), birdZ: program(BIRD_VS, DEPTH_FS), push: program(TRI_VS, PUSH_FS), down: program(TRI_VS, DOWN_FS), up: program(TRI_VS, UP_FS), final: program(TRI_VS, FINAL_FS) };
+const noise = target(512, 512, { wrap: gl.REPEAT, mip: true });
+pass(program(TRI_VS, NOISE_FS), noise, {}); gl.bindTexture(gl.TEXTURE_2D, noise.tex); gl.generateMipmap(gl.TEXTURE_2D);
+let pushA = target(512, 512, { wrap: gl.REPEAT }), pushB = target(512, 512, { wrap: gl.REPEAT }); const litter = target(1024, 512);
+const shadowMap = (() => { const tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tex); gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT24, MAP, MAP);
+  for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE], [gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE], [gl.TEXTURE_COMPARE_FUNC, gl.LEQUAL]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+  const fbo = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fbo); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, tex, 0); return { tex, fbo, w: MAP, h: MAP }; })();
+const fallData = new Float32Array(FALLING * 12).fill(-99), fallBuf = gl.createBuffer(); let fallAt = 0, fallDirty = true;
+
+// ------------------------------------------------------------- settings
+const S = {};
+for (const [key, label, min, max, val] of [['wind', 'Wind', 0, 2, .8], ['gust', 'Gusts', 0, 2, 1], ['dir', 'Direction', 0, 360, 25], ['season', 'Autumn', 0, 1, 0], ['scale', 'Tree size', .5, 1.5, 1], ['space', 'Spacing', .6, 2, 1],
+  ['leaves', 'Leaf density', .2, 1, 1], ['sun', 'Sun height', 15, 80, 40], ['glow', 'Glow', 0, 2, 1], ['tilt', 'Camera tilt', 0, 40, 14]]) {
+  S[key] = val; const row = document.createElement('label'), name = document.createElement('span'), inp = document.createElement('input'); row.className = 'row'; name.textContent = label;
+  Object.assign(inp, { type: 'range', min, max, step: .01 }); inp.value = val; inp.oninput = () => S[key] = +inp.value; row.append(name, inp); $('sliders').append(row);
+}
+// ----------------------------------------------------------------- maths
+const V = { sub: (a, b) => a.map((x, i) => x - b[i]), add: (a, b, k = 1) => a.map((x, i) => x + b[i] * k), dot: (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2],
+  cross: (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]], norm: a => { const l = Math.hypot(...a) || 1; return a.map(x => x / l); } };
+const mul = (a, b) => { const o = new Float32Array(16); for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) for (let k = 0; k < 4; k++) o[c * 4 + r] += a[k * 4 + r] * b[c * 4 + k]; return o; };
+const view = (e, f, r, u) => new Float32Array([r[0], u[0], -f[0], 0, r[1], u[1], -f[1], 0, r[2], u[2], -f[2], 0, -V.dot(r, e), -V.dot(u, e), V.dot(f, e), 1]);
+// ---------------------------------------------------------------- canvas
+const overlay = $('overlay'), octx = overlay.getContext('2d'); let scene, bloom = [], msaa = null, aspect = 1;
+function resize() {
+  const q = +$('quality').value, k = [.7, 1, Math.min(devicePixelRatio || 1, 2)][q], w = Math.max(16, Math.round(innerWidth * k)), h = Math.max(16, Math.round(innerHeight * k));
+  canvas.width = w; canvas.height = h; overlay.width = innerWidth; overlay.height = innerHeight; aspect = w / h;
+  for (const t of [scene, ...bloom]) if (t) { gl.deleteTexture(t.tex); gl.deleteFramebuffer(t.fbo); }
+  if (msaa) { gl.deleteRenderbuffer(msaa.c); gl.deleteRenderbuffer(msaa.z); gl.deleteFramebuffer(msaa.fbo); }
+  scene = target(w, h); bloom = []; for (let i = 1; i < 6; i++) bloom.push(target(Math.max(2, w >> i), Math.max(2, h >> i)));
+  const n = Math.min(4, Math.max(0, ...gl.getInternalformatParameter(gl.RENDERBUFFER, gl.RGBA16F, gl.SAMPLES)));
+  msaa = { c: gl.createRenderbuffer(), z: gl.createRenderbuffer(), fbo: gl.createFramebuffer(), w, h }; gl.bindFramebuffer(gl.FRAMEBUFFER, msaa.fbo);
+  gl.bindRenderbuffer(gl.RENDERBUFFER, msaa.c); gl.renderbufferStorageMultisample(gl.RENDERBUFFER, n, gl.RGBA16F, w, h); gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, msaa.c);
+  gl.bindRenderbuffer(gl.RENDERBUFFER, msaa.z); gl.renderbufferStorageMultisample(gl.RENDERBUFFER, n, gl.DEPTH_COMPONENT24, w, h); gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, msaa.z);
+  if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) fail('Could not create the render target.');
+}
+const cosTilt = () => Math.cos(S.tilt * Math.PI / 180);
+const toWorld = (px, py) => [(px / innerWidth * 2 - 1) * HALF * aspect, (py / innerHeight * 2 - 1) * HALF / cosTilt()];
+const toScreen = p => [(p[0] / (HALF * aspect) + 1) / 2 * innerWidth, (p[1] * cosTilt() / HALF + 1) / 2 * innerHeight];
+
+// ----------------------------------------------------------------- trees
+//            radius height lobes leaves  lobe size, litter colour and strength, colour of falling leaves
+const KINDS = [[2.30, 5.4, 18, 2300, .40, [.17, .095, .04, .75], [.10, .15, .03]], [1.55, 7.6, 0, 2880, 0, [.095, .055, .028, .80], null], [1.50, 6.2, 14, 1350, .37, [.23, .17, .05, .45], [.20, .24, .05]],
+  [1.95, 4.9, 16, 1800, .40, [.36, .060, .018, .85], [.48, .08, .02]], [1.95, 4.0, 16, 1800, .40, [.72, .42, .50, .85], [.82, .55, .62]], [.72, .85, 6, 420, .50, [.08, .06, .03, .40], [.10, .14, .04]]];
+let trees = [], undo = [], nextId = 1, litterDirty = true, time = 0;
+let rs = 7; const rand = () => { rs = rs + 0x6D2B79F5 | 0; let t = Math.imul(rs ^ rs >>> 15, 1 | rs); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+function makeTree(x, z, kind, scale, born) {
+  const K = KINDS[kind], size = scale * (.78 + .44 * rand()), R = K[0] * size, H = K[1] * size, seed = rand(), lobes = new Float32Array(LOBES * 4);
+  for (let i = 0; i < K[2]; i++) { const u = (i + .5) / K[2], a = i * 2.39996 + seed * 6.283 + (rand() - .5) * .8; let r = Math.sqrt(u) * .72 * (.84 + .32 * rand()); r *= 1 + .20 * Math.sin(a * 2 + seed * 20) + .12 * Math.sin(a * 3 + seed * 47);
+    lobes.set([Math.cos(a) * r * R, H * (.60 + .33 * (1 - r * r * 1.35) + .10 * (rand() - .5)), Math.sin(a) * r * R, R * (K[4] - .09 * u) * (.82 + .36 * rand())], i * 4); }
+  return { id: nextId++, x, z, kind, size, R, H, seed, lobes, born, dead: Infinity };
+}
+const live = () => trees.filter(t => t.dead === Infinity);
+const inField = (x, z) => Math.abs(x) < FIELD[0] / 2 - .5 && Math.abs(z) < FIELD[1] / 2 - .3;
+const MIX = [0, 0, 0, 1, 1, 2, 2, 3, 5, 5];
+function plant(x, z, kind, born = time) { if (!inField(x, z)) return false; const all = live(); if (all.length >= MAX_TREES) return false; if (kind === 6) kind = MIX[Math.floor(rand() * MIX.length)];
+  const R = KINDS[kind][0] * S.scale; for (const t of all) if (Math.hypot(t.x - x, t.z - z) < (R + t.R) * .72 * S.space) return false; trees.push(makeTree(x, z, kind, S.scale, born)); litterDirty = true; return true; }
+function brush(a, b, r, kind) { const L = Math.hypot(b[0] - a[0], b[1] - a[1]), n = Math.max(1, Math.ceil(L / .4)); for (let i = 1; i <= n; i++) for (let k = 0; k < 8; k++) { const t = i / n, an = rand() * 6.283, d = k ? r * Math.sqrt(rand()) : 0; plant(a[0] + (b[0] - a[0]) * t + Math.cos(an) * d, a[1] + (b[1] - a[1]) * t + Math.sin(an) * d, kind); } }
+function kill(t, quiet) { t.dead = time; litterDirty = true; if (!quiet) shed(t, 26); }
+function eraseAt(a, b, r) { const d = [b[0] - a[0], b[1] - a[1]], q = d[0] * d[0] + d[1] * d[1]; for (const t of live()) { const k = q ? Math.max(0, Math.min(1, ((t.x - a[0]) * d[0] + (t.z - a[1]) * d[1]) / q)) : 0; if (Math.hypot(t.x - a[0] - d[0] * k, t.z - a[1] - d[1] * k) < r + t.R * .3) kill(t); } }
+function remember() { undo.push(live()); if (undo.length > 40) undo.shift(); $('undo').disabled = false; }
+function restore(list) { const keep = new Set(list); for (const t of live()) if (!keep.has(t)) kill(t, true); const now = new Set(live()); for (const t of list) if (!now.has(t)) { if (!trees.includes(t)) trees.push(t); t.dead = Infinity; t.born = time; } litterDirty = true; }
+$('undo').onclick = () => { if (undo.length) restore(undo.pop()); $('undo').disabled = !undo.length; };
+$('clear').onclick = () => { remember(); for (const t of live()) kill(t, true); };
+function shed(t, n, spread = 1) { const c = KINDS[t.kind][6]; if (!c || t.H < .5) return; for (let i = 0; i < n; i++) { const m = Math.random, a = m() * 6.283, r = t.R * .9 * Math.sqrt(m()), s = S.season, col = t.kind === 3 || t.kind === 4 && s < .3 ? c : [c[0] + (.42 - c[0]) * s, c[1] + (.18 - c[1]) * s, c[2] * (1 - s * .5)], v = spread * m(), l = .7 + .6 * m();
+  fallData.set([t.x + Math.cos(a) * r, t.H * (.55 + .35 * m()), t.z + Math.sin(a) * r, time, Math.cos(a) * v, Math.sin(a) * v, (t.kind === 4 ? .075 : .125) * (.7 + .6 * m()), m(), ...col.map(x => x * l), 1], fallAt * 12); fallAt = (fallAt + 1) % FALLING; } fallDirty = true; }
+const pathY = x => Math.sin(x * .20) * 2.3 + Math.sin(x * .47 + 1) * .7 + .6;
+function defaultForest() { // woodland on both sides of a trail, with a clearing
+  for (const t of live()) kill(t, true); rs = 11; const keep = [S.scale, S.space]; S.scale = S.space = 1; const off = (x, z) => Math.abs(z - pathY(x)) > 2.5 && Math.hypot((x + 4.5) / 1.3, z + 3.6) > 2.6 && Math.hypot((x - 6) / 1.5, z - 6) > 1.6;
+  const at = (x, z, k) => plant(x, z, k); at(-7.8, 5.6, 4); at(1.6, 4.2, 4); at(-1.0, -5.4, 3); at(5.0, -2.6, 3); at(-10.6, -3.6, 0); at(3.0, -6.2, 0);
+  for (let i = 0; i < 9000; i++) { const x = (rand() - .5) * FIELD[0], z = (rand() - .5) * FIELD[1]; if (!off(x, z)) continue; const f = Math.sin(x * .33 + 1.4) + Math.sin(z * .41 + x * .13), r = rand(); plant(x, z, f > .75 ? (r < .85 ? 1 : 2) : f < -.95 ? (r < .7 ? 2 : 0) : r < .72 ? 0 : r < .80 ? 3 : r < .9 ? 1 : 2); }
+  for (let i = 0; i < 900; i++) { const x = (rand() - .5) * FIELD[0], z = (rand() - .5) * FIELD[1]; if (Math.abs(z - pathY(x)) > 1.6) plant(x, z, 5); } [S.scale, S.space] = keep; }
+$('reset').onclick = () => { remember(); defaultForest(); };
+function drawLitter() { litterDirty = false; gl.disable(gl.DEPTH_TEST); bind(litter); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA); use(P.litter, { uNoise: noise });
+  for (const t of live()) { gl.uniform4f(P.litter.u.uAt.loc, t.x, t.z, t.R * 1.35, 0); gl.uniform4f(P.litter.u.uTint.loc, ...KINDS[t.kind][5]); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4); } gl.disable(gl.BLEND); }
+
+// ----------------------------------------------------------------- birds
+const birds = Array.from({ length: BIRDS }, () => ({ p: [999, 9, 999], a: 0, v: 0, up: 9 })), birdArr = new Float32Array(BIRDS * 4); let birdWait = 3;
+function flyBy() { const a = Math.random() * 6.283, w = HALF * aspect + 4, d = Math.max(w * Math.abs(Math.cos(a)), 13 * Math.abs(Math.sin(a))) + 5, o = (Math.random() - .5) * 8; birds.forEach((b, i) => { const row = Math.ceil(i / 2) * 1.05, s = i % 2 ? 1 : -1, back = d + row * .9 + Math.random() * .5, side = o + row * s + (Math.random() - .5) * .5; b.p = [-Math.cos(a) * back - Math.sin(a) * side, 10 + Math.random(), -Math.sin(a) * back + Math.cos(a) * side]; b.a = a; b.v = 5.2; b.up = b.p[1]; }); }
+function startle(at) { const near = live().filter(t => t.kind !== 5 && Math.hypot(t.x - at[0], t.z - at[1]) < 3.2); if (!near.length || birds.some(b => Math.abs(b.p[0]) < HALF * aspect + 2 && Math.abs(b.p[2]) < 12)) return; birds.forEach(b => { const t = near[Math.floor(Math.random() * near.length)], a = Math.random() * 6.283; b.p = [t.x + Math.cos(a) * t.R * .5, t.H * .8, t.z + Math.sin(a) * t.R * .5]; b.a = a; b.v = 4.5 + Math.random() * 2; b.up = 9 + Math.random() * 3; }); }
+function stepBirds(dt) { let away = true; birds.forEach((b, i) => { b.a += Math.sin(time * .5 + 1) * .10 * dt + Math.sin(time * 1.7 + i * 2.1) * .12 * dt; b.p[0] += Math.cos(b.a) * b.v * dt; b.p[2] += Math.sin(b.a) * b.v * dt; b.p[1] += (b.up - b.p[1]) * dt * .8; if (Math.abs(b.p[0]) < HALF * aspect + 12 && Math.abs(b.p[2]) < 24) away = false; birdArr.set([...b.p, b.a], i * 4); });
+  if (away && (birdWait -= dt) < 0) { flyBy(); birdWait = 9 + Math.random() * 12; } }
+
+// ----------------------------------------------------------- interaction
+let tool = 'plant', down = false, last = null, hover = null, lastHover = null; const bursts = [0, 1, 2, 3].map(() => [0, 0, 99, 0]); let nextBurst = 0;
+const HINTS = { plant: 'Drag to plant trees. They keep their distance from each other.', erase: 'Drag to clear trees.', touch: 'Move over the crowns to brush them. Click for a burst of wind.' };
+function setTool(t) { tool = t; $('hint').textContent = HINTS[t]; $('drawopts').style.display = t === 'touch' ? 'none' : ''; $('kindRow').style.display = $('addRow').style.display = t === 'plant' ? '' : 'none'; document.querySelectorAll('[data-tool]').forEach(b => b.setAttribute('aria-pressed', b.dataset.tool === t)); ring(); }
+document.querySelectorAll('[data-tool]').forEach(b => b.onclick = () => { hover = null; setTool(b.dataset.tool); });
+function ring(at = hover) { octx.clearRect(0, 0, overlay.width, overlay.height); if (tool === 'touch' || !at) return;
+  const [x, y] = toScreen(at), r = +$('size').value / HALF * innerHeight / 2; octx.beginPath(); octx.ellipse(x, y, r, r * cosTilt(), 0, 0, 7);
+  octx.lineWidth = 3; octx.strokeStyle = 'rgba(20,25,10,.5)'; octx.stroke(); octx.lineWidth = 1.5; octx.strokeStyle = '#fff'; octx.stroke(); }
+const dab = (a, b) => tool === 'plant' ? brush(a, b, +$('size').value, +$('kind').value) : eraseAt(a, b, +$('size').value);
+canvas.onpointerdown = e => { canvas.setPointerCapture(e.pointerId); down = true; hover = last = toWorld(e.clientX, e.clientY);
+  if (tool === 'touch') { bursts[nextBurst] = [...last, 0, 1]; nextBurst = (nextBurst + 1) % 4; for (const t of live()) { const d = Math.hypot(t.x - last[0], t.z - last[1]); if (d < 5) shed(t, Math.round(16 * (1 - d / 5)) + 2, 1.6); } startle(last); return; }
+  remember(); if (tool === 'plant' && !$('additive').checked) for (const t of live()) kill(t, true); dab(last, last); };
+canvas.onpointermove = e => { hover = toWorld(e.clientX, e.clientY); ring(); if (down && tool !== 'touch' && Math.hypot(hover[0] - last[0], hover[1] - last[1]) > .15) { dab(last, hover); last = hover; } };
+canvas.onpointerup = canvas.onpointercancel = () => { down = false; };
+canvas.onpointerleave = () => { if (!down) { hover = null; ring(); } };
+$('size').oninput = () => ring([0, 0]); $('quality').onchange = resize; let rt; addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(resize, 120); });
+
+// ------------------------------------------------------------------ loop
+let wo = [0, 0]; const STEP = 1 / 60;
+function step() {
+  time += STEP; const a = S.dir * Math.PI / 180, sp = (.25 + .75 * S.wind) * STEP; wo = [wo[0] + Math.cos(a) * sp, wo[1] + Math.sin(a) * sp]; for (const b of bursts) b[2] += STEP;
+  gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND); const touch = tool === 'touch' && hover, from = touch && lastHover ? lastHover : hover || [0, 0];
+  pass(P.push, pushB, { uPush: pushA, uPtr: [...from, ...(hover || [0, 0])], uPress: touch ? 1 : 0, uBurst: bursts.flat() }); [pushA, pushB] = [pushB, pushA]; lastHover = touch ? hover : null;
+  trees = trees.filter(t => time - t.dead < .55 || t.dead === Infinity); if (trees.length && Math.random() < STEP * S.wind * (4 + 26 * S.season * (S.season < .97))) shed(trees[Math.floor(Math.random() * trees.length)], 1 + Math.floor(Math.random() * 3), .5); stepBirds(STEP);
+}
+const growth = t => { const k = Math.min(1, (time - t.born) / 1.3), g = 1 + 2.2 * Math.pow(k - 1, 3) + 1.2 * Math.pow(k - 1, 2); return Math.max(.001, g * (t.dead === Infinity ? 1 : Math.pow(Math.max(0, 1 - (time - t.dead) / .5), 1.5))); };
+function render() {
+  if (litterDirty) drawLitter();
+  const t = S.tilt * Math.PI / 180, c = Math.cos(t), s = Math.sin(t), f = [0, -c, -s], HW = HALF * aspect;
+  const vp = mul(new Float32Array([1 / HW, 0, 0, 0, 0, 1 / HALF, 0, 0, 0, 0, -1 / 40, 0, 0, 0, 0, 1]), view([0, 0, 0], f, [1, 0, 0], [0, s, -c]));
+  const el = S.sun * Math.PI / 180, az = -2.1, sun = [Math.cos(el) * Math.cos(az), Math.sin(el), Math.cos(el) * Math.sin(az)], w = Math.min(1, (S.sun - 8) / 40), k = 3.0 + 1.0 * w;
+  const zMax = HALF / c + 1.5, R = Math.hypot(HW + 1, zMax), sf = sun.map(x => -x), sr = V.norm(V.cross(sf, [0, 1, 0])), su = V.cross(sr, sf);
+  const g = { uVP: vp, uSVP: mul(new Float32Array([1 / R, 0, 0, 0, 0, 1 / R, 0, 0, 0, 0, -1 / 40, 0, 0, 0, 0, 1]), view([0, 0, 0], sf, sr, su)), uView: [0, c, s], uSun: sun, uSunCol: [1, .64 + .30 * w, .36 + .50 * w].map(x => x * k), uWO: wo, uWDir: [Math.cos(S.dir * Math.PI / 180), Math.sin(S.dir * Math.PI / 180)],
+    uTime: time, uWind: S.wind, uGust: S.gust, uGlow: S.glow, uSeason: S.season, uPix: 2 * HALF / canvas.height, uRes: canvas.height, uNoise: noise, uPush: pushA, uLitter: litter, uShadow: shadowMap, uBird: birdArr };
+  const lod = [.6, 1, 1][+$('quality').value] * S.leaves, reach = Math.min(12, 7.5 / Math.tan(el)), sh = [Math.cos(az) * reach, Math.sin(az) * reach], seen = (t, m) => Math.abs(t.x) < HW + m && t.z > -zMax - m && t.z < zMax + m + t.H * Math.tan(S.tilt * Math.PI / 180);
+  const cam = trees.filter(t => seen(t, t.R * 1.3)), cast = trees.filter(t => { for (const q of [0, .5, 1]) if (seen({ ...t, x: t.x - sh[0] * q, z: t.z - sh[1] * q }, 3)) return true; return false; });
+  const forest = (list, leaf, wood, uCast) => { for (const [prog, isLeaf] of [[wood, 0], [leaf, 1]]) { if (isLeaf && !uCast) gl.enable(gl.SAMPLE_ALPHA_TO_COVERAGE); use(prog, { ...g, uCast });
+      for (const t of list) { const K = KINDS[t.kind], u = prog.u; gl.uniform4f(u.uTree.loc, t.x, t.z, t.seed, growth(t)); gl.uniform4f(u.uShape.loc, t.R, t.H, K[2], t.size); gl.uniform1i(u.uKind.loc, t.kind); gl.uniform4fv(u.uLobe.loc, t.lobes);
+        if (isLeaf) { const n = Math.ceil(K[3] * lod * Math.min(1.25, Math.max(.6, t.size)) / 96) * 96; gl.uniform1i(u.uCount.loc, n); gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n); } else gl.drawArraysInstanced(gl.TRIANGLES, 0, 144, t.kind === 1 ? 48 : t.kind === 5 ? 1 + K[2] : 1 + K[2] * (S.season > .5 ? 7 : 3)); } }
+    gl.disable(gl.SAMPLE_ALPHA_TO_COVERAGE); };
+  gl.disable(gl.BLEND); gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL);
+  bind(shadowMap); gl.clear(gl.DEPTH_BUFFER_BIT); forest(cast, P.leafZ, P.woodZ, 1); use(P.birdZ, { ...g, uCast: 1 }); gl.drawArraysInstanced(gl.TRIANGLES, 0, 27, BIRDS);
+  bind(msaa); gl.clear(gl.DEPTH_BUFFER_BIT); use(P.bird, { ...g, uCast: 0 }); gl.drawArraysInstanced(gl.TRIANGLES, 0, 27, BIRDS); forest(cam, P.leaf, P.wood, 0);
+  const gx = Math.floor(-HW / GRASS) - 3, gz = Math.floor(-HALF / c / GRASS) - 3, nx = -2 * gx, nz = -2 * gz; use(P.grass, g); gl.uniform4i(P.grass.u.uGrid.loc, gx, gz, nx, nz); gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 5, nx * nz);
+  use(P.ground, g); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  gl.bindBuffer(gl.ARRAY_BUFFER, fallBuf); if (fallDirty) { gl.bufferData(gl.ARRAY_BUFFER, fallData, gl.DYNAMIC_DRAW); fallDirty = false; } gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
+  for (const i of [0, 1, 2]) { gl.enableVertexAttribArray(i); gl.vertexAttribPointer(i, 4, gl.FLOAT, false, 48, i * 16); } use(P.fall, g); gl.drawArrays(gl.POINTS, 0, FALLING); for (const i of [0, 1, 2]) gl.disableVertexAttribArray(i); gl.depthMask(true); gl.disable(gl.BLEND); gl.disable(gl.DEPTH_TEST);
+  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, msaa.fbo); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, scene.fbo); gl.blitFramebuffer(0, 0, msaa.w, msaa.h, 0, 0, msaa.w, msaa.h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+  let src = scene; bloom.forEach((b, i) => { pass(P.down, b, { uA: src, uPxl: [.5 / b.w, .5 / b.h], uK: i ? 0 : .9 }); src = b; });
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE); for (let i = bloom.length - 1; i > 0; i--) pass(P.up, bloom[i - 1], { uA: bloom[i], uPxl: [1 / bloom[i].w, 1 / bloom[i].h] }); gl.disable(gl.BLEND);
+  pass(P.final, null, { uA: scene, uB: bloom[0] });
+}
+let prev = 0, acc = 0, fc = 0, ft = 0;
+function frame(now) {
+  requestAnimationFrame(frame); acc += Math.min(.05, (now - prev) / 1000 || 0); prev = now; while (acc >= STEP) { step(); acc -= STEP; }
+  render(); fc++; if (now - ft > 500) { $('fps').textContent = `${Math.round(fc * 1000 / (now - ft))} fps at ${canvas.width}×${canvas.height}`; fc = 0; ft = now; }
+}
+resize(); setTool('plant'); defaultForest(); for (const t of trees) t.born = -9; for (let i = 0; i < 30; i++) step(); /*TEST*/ requestAnimationFrame(frame);
+</script>
+</body>
+</html>
