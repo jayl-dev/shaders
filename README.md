@@ -30,6 +30,8 @@ And its version of the game: **[play it here](https://jayl-dev.github.io/shaders
 
 [![Frostbell, a Christmas village game by Astra](screenshots/astra/town.jpg)](https://jayl-dev.github.io/shaders/astra/town.html)
 
+**My take:** what Opus 5.6 created is clearly better for my taste. I also had to reprompt Astra a couple of times to add all the effects I wanted, and correct its mistakes a few times.
+
 ## Try it yourself
 
 To test the AI models you're interested in, try these prompts. They're abstract on purpose: they name the techniques but not how to use them, so it takes a very capable model to do them well.
